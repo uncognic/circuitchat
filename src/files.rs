@@ -13,8 +13,8 @@ pub fn encode_version_negotiate() -> Vec<u8> {
     let (major, minor, patch) = protocol_version();
     vec![0x00, MSG_VERSION_NEGOTIATE, major, minor, patch]
 }
-use rand::Rng;
-use rand::distributions::Alphanumeric;
+use rand::RngExt;
+use rand::distr::Alphanumeric;
 use std::error::Error;
 use std::fs;
 use std::io::{Read, Seek, Write};
@@ -427,7 +427,7 @@ pub fn randomize_filename_preserve_ext(name: &str) -> String {
         .extension()
         .map(|e| e.to_string_lossy().to_string());
 
-    let token: String = rand::thread_rng()
+    let token: String = rand::rng()
         .sample_iter(&Alphanumeric)
         .take(12)
         .map(char::from)

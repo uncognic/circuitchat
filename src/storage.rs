@@ -1,7 +1,7 @@
 use argon2::Argon2;
-use chacha20poly1305::aead::{Aead, KeyInit, OsRng};
-use chacha20poly1305::{AeadCore, XChaCha20Poly1305, XNonce};
-use rand::RngCore;
+use chacha20poly1305::aead::{Aead, Generate, KeyInit};
+use chacha20poly1305::{XChaCha20Poly1305, XNonce};
+use rand::Rng;
 use rusqlite::Connection;
 use std::error::Error;
 use std::io::Write;
@@ -18,7 +18,7 @@ fn derive_key(passphrase: &str, salt: &[u8; 16]) -> Result<[u8; 32], Box<dyn Err
 
 fn encrypt(key: &[u8; 32], plaintext: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
     let cipher = XChaCha20Poly1305::new(key.into());
-    let nonce = XChaCha20Poly1305::generate_nonce(&mut OsRng);
+    let nonce = XNonce::generate();
     let ciphertext = cipher
         .encrypt(&nonce, plaintext)
         .map_err(|e| format!("encryption failed: {}", e))?;
@@ -34,10 +34,10 @@ fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
         return Err("ciphertext too short".into());
     }
     let (nonce_bytes, ct) = data.split_at(24);
-    let nonce = XNonce::from_slice(nonce_bytes);
+    let nonce = XNonce::try_from(nonce_bytes).map_err(|_| "invalid nonce")?;
     let cipher = XChaCha20Poly1305::new(key.into());
     let plaintext = cipher
-        .decrypt(nonce, ct)
+        .decrypt(&nonce, ct)
         .map_err(|_| "decryption failed, wrong passphrase?")?;
     Ok(plaintext)
 }
@@ -74,7 +74,7 @@ impl Storage {
 
         let key = if is_new {
             let mut salt = [0u8; 16];
-            rand::thread_rng().fill_bytes(&mut salt);
+            rand::rng().fill_bytes(&mut salt);
             let key = derive_key(passphrase, &salt)?;
 
             let check = encrypt(&key, b"circuitchat")?;
