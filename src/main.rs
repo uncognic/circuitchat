@@ -37,6 +37,9 @@ const CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(
 // Onion connections normally complete in seconds; past this, a fresh
 // attempt usually gets there faster than continuing to wait.
 const CONNECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+// Each connection allows one password guess, so after a failed attempt the
+// listener waits before accepting the next one: 2s, 4s, 8s, ... up to 5 min.
+const AUTH_BACKOFF_MAX_SECS: u64 = 300;
 
 struct StatusContext {
     bootstrap_secs: Option<f64>,
@@ -1139,6 +1142,7 @@ async fn run_responder(
     println!("share your address with your peer. waiting for connection...");
 
     let mut stream_requests = handle_rend_requests(rend_requests);
+    let mut failed_auths: u32 = 0;
 
     while let Some(stream_request) = stream_requests.next().await {
         let data_stream = match stream_request.accept(Connected::new_empty()).await {
@@ -1165,7 +1169,15 @@ async fn run_responder(
             if let Some(ref mut p) = auth_pw {
                 p.zeroize();
             }
-            eprintln!("authentication failed: {}", e);
+            failed_auths += 1;
+            let delay = 2u64
+                .saturating_pow(failed_auths)
+                .min(AUTH_BACKOFF_MAX_SECS);
+            eprintln!(
+                "authentication failed: {} (waiting {}s before accepting another connection)",
+                e, delay
+            );
+            tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
             continue;
         }
         if let Some(ref mut p) = auth_pw {
