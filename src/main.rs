@@ -34,6 +34,9 @@ use chrono::Local;
 
 const PATTERN: &str = "Noise_NN_25519_ChaChaPoly_BLAKE2s";
 const CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(10);
+// Onion connections normally complete in seconds; past this, a fresh
+// attempt usually gets there faster than continuing to wait.
+const CONNECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
 
 struct StatusContext {
     bootstrap_secs: Option<f64>,
@@ -974,7 +977,25 @@ async fn run_initiator(
             );
         }
 
-        match tor.connect_with_prefs((peer_onion, 9999u16), &prefs).await {
+        let attempt_result = match tokio::time::timeout(
+            CONNECT_ATTEMPT_TIMEOUT,
+            tor.connect_with_prefs((peer_onion, 9999u16), &prefs),
+        )
+        .await
+        {
+            Ok(result) => result,
+            Err(_) => {
+                eprintln!(
+                    "[{:.1}s] attempt {} timed out after {}s",
+                    start.elapsed().as_secs_f64(),
+                    attempt,
+                    CONNECT_ATTEMPT_TIMEOUT.as_secs()
+                );
+                continue;
+            }
+        };
+
+        match attempt_result {
             Ok(stream) => {
                 println!("connected in {:.1}s", start.elapsed().as_secs_f64());
                 let mut np = NoisePeer::connect(stream, PATTERN).await.map_err(|e| {
