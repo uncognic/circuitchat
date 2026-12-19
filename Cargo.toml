@@ -1,30 +1,29 @@
 [package]
 name = "circuitchat"
-version = "1.9.0"
+version = "2.0.0"
 edition = "2024"
 
 [dependencies]
 snow = "0.10.0"
 tokio = { version = "1.49.0", features = ["net", "time", "rt-multi-thread", "macros", "io-util", "io-std"] }
-arti-client = { version = "0.39.0", features = ["onion-service-client", "onion-service-service", "experimental-api", "bridge-client", "pt-client"] }
-tor-rtcompat = { version = "0.39.0", features = ["tokio"] }
-tor-hsservice = "0.39.0"
+arti-client = { version = "0.49.0", features = ["onion-service-client", "onion-service-service", "experimental-api", "bridge-client", "pt-client"] }
+tor-rtcompat = { version = "0.49.0", features = ["tokio"] }
+tor-hsservice = "0.49.0"
 futures = "0.3"
-tor-cell = "0.39.0"
-rusqlite = { version = "0.38.0", features = ["bundled"] }
-safelog = "0.7.2"
+tor-cell = "0.49.0"
+rusqlite = { version = "0.42", features = ["bundled"] }
+safelog = "0.10.2"
 serde = "1.0.228"
 toml = "1.0.3"
 rpassword = "7.4.0"
-chacha20poly1305 = "0.10"
-argon2 = "0.5.3"
-rand = "0.8"
+chacha20poly1305 = "0.11"
+argon2 = "0.6"
+rand = "0.10"
 ratatui = "0.30.0"
 crossterm = { version = "0.29.0", features = ["event-stream"] }
 chrono = "0.4.44"
-hmac = "0.12.1"
-sha256 = "1.6.0"
-sha2 = "0.10.9"
+hmac = "0.13"
+sha2 = "0.11"
 hex = "0.4.3"
 xxhash-rust = "0.8.15"
 zeroize = "1.8.2"
