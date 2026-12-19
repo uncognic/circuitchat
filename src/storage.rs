@@ -45,11 +45,15 @@ fn decrypt(key: &[u8; 32], data: &[u8]) -> Result<Vec<u8>, Box<dyn Error>> {
 pub struct Storage {
     conn: Connection,
     key: [u8; 32],
+    path: PathBuf,
 }
 
 impl Storage {
     pub fn open(passphrase: &str) -> Result<Self, Box<dyn Error>> {
-        let db_path = db_path()?;
+        Self::open_at(db_path()?, passphrase)
+    }
+
+    fn open_at(db_path: PathBuf, passphrase: &str) -> Result<Self, Box<dyn Error>> {
         let is_new = !db_path.exists();
         let conn = Connection::open(&db_path)?;
 
@@ -95,7 +99,11 @@ impl Storage {
             key
         };
 
-        Ok(Storage { conn, key })
+        Ok(Storage {
+            conn,
+            key,
+            path: db_path,
+        })
     }
 
     pub fn save_message(
@@ -147,10 +155,8 @@ impl Storage {
         self.key.zeroize();
 
         drop(self.conn);
-        if let Ok(path) = db_path() {
-            if path.exists() {
-                let _ = zero_and_delete_file(&path);
-            }
+        if self.path.exists() {
+            let _ = zero_and_delete_file(&self.path);
         }
     }
     pub fn search_history(&self, term: &str) -> Result<Vec<Message>, Box<dyn Error>> {
@@ -214,7 +220,7 @@ pub struct Message {
     pub timestamp: i64,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Debug)]
 pub enum MessageDirection {
     Sent,
     Received,
@@ -236,5 +242,138 @@ impl MessageDirection {
             "system" => MessageDirection::System,
             _ => MessageDirection::Received,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const KEY: [u8; 32] = [7u8; 32];
+
+    fn temp_db() -> (tempfile::TempDir, PathBuf) {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("circuitchat.db");
+        (dir, path)
+    }
+
+    #[test]
+    fn encrypt_decrypt_roundtrip() {
+        let blob = encrypt(&KEY, b"hello over tor").unwrap();
+        assert_eq!(decrypt(&KEY, &blob).unwrap(), b"hello over tor");
+    }
+
+    #[test]
+    fn encrypt_uses_a_fresh_nonce_each_time() {
+        let a = encrypt(&KEY, b"same").unwrap();
+        let b = encrypt(&KEY, b"same").unwrap();
+        assert_ne!(a[..24], b[..24]);
+    }
+
+    #[test]
+    fn decrypt_with_wrong_key_fails() {
+        let blob = encrypt(&KEY, b"secret").unwrap();
+        assert!(decrypt(&[8u8; 32], &blob).is_err());
+    }
+
+    #[test]
+    fn decrypt_rejects_tampered_ciphertext() {
+        let mut blob = encrypt(&KEY, b"secret").unwrap();
+        let last = blob.len() - 1;
+        blob[last] ^= 0x01;
+        assert!(decrypt(&KEY, &blob).is_err());
+    }
+
+    #[test]
+    fn decrypt_rejects_input_shorter_than_nonce() {
+        assert!(decrypt(&KEY, &[0u8; 23]).is_err());
+    }
+
+    // The next two tests pin outputs of the current implementation. If either
+    // fails after a dependency upgrade, databases written by earlier versions
+    // can no longer be opened.
+    #[test]
+    fn derive_key_is_stable() {
+        let key = derive_key("hunter2", &[1u8; 16]).unwrap();
+        assert_eq!(
+            hex::encode(key),
+            "90826dbae92d150295d5b25b78caebcf1d2165810a02e684befd74dd7d8c33c7"
+        );
+    }
+
+    #[test]
+    fn decrypts_blob_written_by_earlier_version() {
+        let blob = hex::decode(
+            "13d3dab167db34dd74b978b2a7829376dcaeccc4b4a7332ff1f3ac4eca57f55ba26c88e18c58c0b65a0af8342509e2870bbc44",
+        )
+        .unwrap();
+        assert_eq!(decrypt(&KEY, &blob).unwrap(), b"circuitchat");
+    }
+
+    #[test]
+    fn history_survives_reopen_in_order() {
+        let (_dir, path) = temp_db();
+        {
+            let s = Storage::open_at(path.clone(), "pass").unwrap();
+            for msg in ["one", "two", "three"] {
+                s.save_message(MessageDirection::Sent, msg.as_bytes()).unwrap();
+            }
+            s.save_message(MessageDirection::Received, b"four").unwrap();
+        }
+        let s = Storage::open_at(path, "pass").unwrap();
+        let got: Vec<_> = s
+            .load_history()
+            .unwrap()
+            .into_iter()
+            .map(|m| (m.direction, String::from_utf8(m.content).unwrap()))
+            .collect();
+        assert_eq!(
+            got,
+            vec![
+                (MessageDirection::Sent, "one".to_string()),
+                (MessageDirection::Sent, "two".to_string()),
+                (MessageDirection::Sent, "three".to_string()),
+                (MessageDirection::Received, "four".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    fn history_is_not_stored_in_plaintext() {
+        let (_dir, path) = temp_db();
+        {
+            let s = Storage::open_at(path.clone(), "pass").unwrap();
+            s.save_message(MessageDirection::Sent, b"meet at the old bridge").unwrap();
+        }
+        let raw = std::fs::read(&path).unwrap();
+        let needle = b"old bridge";
+        assert!(!raw.windows(needle.len()).any(|w| w == needle));
+    }
+
+    #[test]
+    fn reopen_with_wrong_passphrase_fails() {
+        let (_dir, path) = temp_db();
+        drop(Storage::open_at(path.clone(), "right").unwrap());
+        assert!(Storage::open_at(path, "wrong").is_err());
+    }
+
+    #[test]
+    fn search_is_case_insensitive() {
+        let (_dir, path) = temp_db();
+        let s = Storage::open_at(path, "pass").unwrap();
+        s.save_message(MessageDirection::Sent, b"Hello World").unwrap();
+        s.save_message(MessageDirection::Received, b"something else").unwrap();
+        let hits = s.search_history("hello").unwrap();
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].content, b"Hello World");
+    }
+
+    #[test]
+    fn wipe_deletes_the_database_file() {
+        let (_dir, path) = temp_db();
+        let s = Storage::open_at(path.clone(), "pass").unwrap();
+        s.save_message(MessageDirection::Sent, b"gone").unwrap();
+        s.wipe();
+        assert!(!path.exists());
     }
 }

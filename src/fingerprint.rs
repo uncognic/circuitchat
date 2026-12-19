@@ -44,3 +44,27 @@ pub fn derive_fingerprint(session_hash: &[u8]) -> String {
     };
     format!("{}-{}-{}-{}-{}-{}", w(0), w(2), w(4), w(6), w(8), w(10))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fingerprint_is_six_words_from_the_list() {
+        let fp = derive_fingerprint(&[0x5a; 32]);
+        let words: Vec<_> = fp.split('-').collect();
+        assert_eq!(words.len(), 6);
+        assert!(words.iter().all(|w| WORDS.contains(w)));
+    }
+
+    // Peers compare fingerprints out of band, so both versions must derive the
+    // same words from the same handshake. Changing WORDS breaks this test.
+    #[test]
+    fn fingerprint_is_stable() {
+        let hash: Vec<u8> = (0u8..32).collect();
+        assert_eq!(
+            derive_fingerprint(&hash),
+            "arrow-proud-world-plumb-wheel-pause"
+        );
+    }
+}

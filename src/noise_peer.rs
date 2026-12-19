@@ -179,3 +179,117 @@ fn derive_proof(password: &str, label: &str) -> Vec<u8> {
     mac.update(label.as_bytes());
     mac.finalize().into_bytes().to_vec()
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::io::DuplexStream;
+
+    async fn connected_pair() -> (NoisePeer<DuplexStream>, NoisePeer<DuplexStream>) {
+        let (a, b) = tokio::io::duplex(1 << 17);
+        let (init, resp) = tokio::join!(
+            NoisePeer::connect(a, crate::PATTERN),
+            NoisePeer::accept(b, crate::PATTERN)
+        );
+        (init.unwrap(), resp.unwrap())
+    }
+
+    #[tokio::test]
+    async fn handshake_gives_both_sides_the_same_fingerprint() {
+        let (init, resp) = connected_pair().await;
+        assert_eq!(init.session_fingerprint, resp.session_fingerprint);
+        assert_eq!(init.session_fingerprint.split('-').count(), 6);
+    }
+
+    #[tokio::test]
+    async fn each_session_gets_a_new_fingerprint() {
+        let (a, _a) = connected_pair().await;
+        let (b, _b) = connected_pair().await;
+        assert_ne!(a.session_fingerprint, b.session_fingerprint);
+    }
+
+    #[tokio::test]
+    async fn messages_roundtrip_in_both_directions() {
+        let (mut init, mut resp) = connected_pair().await;
+        let big = vec![0xAB; 60_000];
+        for msg in [&b"hi"[..], b"", &big] {
+            init.send(msg).await.unwrap();
+            assert_eq!(resp.recv().await.unwrap(), msg);
+            resp.send(msg).await.unwrap();
+            assert_eq!(init.recv().await.unwrap(), msg);
+        }
+    }
+
+    #[tokio::test]
+    async fn back_to_back_frames_are_split_correctly() {
+        let (mut init, mut resp) = connected_pair().await;
+        for i in 0..3u8 {
+            init.send(&[i; 10]).await.unwrap();
+        }
+        for i in 0..3u8 {
+            assert_eq!(resp.recv().await.unwrap(), vec![i; 10]);
+        }
+    }
+
+    #[tokio::test]
+    async fn forged_frame_is_rejected() {
+        let (mut init, mut resp) = connected_pair().await;
+        send_frame(&mut init.stream, &[0u8; 32]).await.unwrap();
+        assert!(resp.recv().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn oversized_frames_are_rejected() {
+        let (mut a, mut b) = tokio::io::duplex(64);
+        a.write_all(&65_536u32.to_be_bytes()).await.unwrap();
+        assert!(recv_frame(&mut b).await.is_err());
+
+        let (mut init, mut resp) = connected_pair().await;
+        init.stream.write_all(&65_536u32.to_be_bytes()).await.unwrap();
+        assert!(resp.recv().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_passes_with_matching_password() {
+        let (mut init, mut resp) = connected_pair().await;
+        let (i, r) = tokio::join!(
+            init.auth_initiator(Some("pw")),
+            resp.auth_responder(Some("pw"))
+        );
+        i.unwrap();
+        r.unwrap();
+
+        init.send(b"after auth").await.unwrap();
+        assert_eq!(resp.recv().await.unwrap(), b"after auth");
+    }
+
+    #[tokio::test]
+    async fn auth_fails_on_both_sides_with_wrong_password() {
+        let (mut init, mut resp) = connected_pair().await;
+        let (i, r) = tokio::join!(
+            init.auth_initiator(Some("guess")),
+            resp.auth_responder(Some("pw"))
+        );
+        assert!(i.is_err());
+        assert!(r.is_err());
+    }
+
+    #[tokio::test]
+    async fn auth_is_skipped_when_responder_has_no_password() {
+        let (mut init, mut resp) = connected_pair().await;
+        let (i, r) = tokio::join!(init.auth_initiator(Some("pw")), resp.auth_responder(None));
+        i.unwrap();
+        r.unwrap();
+    }
+
+    // Pins the current proof derivation. If this fails after a dependency
+    // upgrade, password auth breaks between old and new versions.
+    #[test]
+    fn auth_proof_is_stable() {
+        let proof = derive_proof("hunter2", "circuitchat-auth-initiator");
+        assert_eq!(
+            hex::encode(proof),
+            "691f2fd60f4632948f2fdf7abc633df21334a2506d66ea9c0cb7b5935851b820"
+        );
+    }
+}
