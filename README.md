@@ -2,9 +2,6 @@
 
 p2p encrypted messaging over tor in rust. creates ephemeral onion services for chat using the [Noise Protocol Framework](https://noiseprotocol.org/).
 
-- main site: https://circuitchat.1707070.xyz
-- onion: http://si52lslgxgqnzom5bsbyr7axyj6r3ykelskahuuf36dxrzrbsppio5qd.onion/
-
 <video src="https://github.com/user-attachments/assets/42a4bd25-fde1-499a-b008-045f01308843" autoplay loop muted playback-inline></video>
 
 ## Features
