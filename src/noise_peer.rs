@@ -11,7 +11,13 @@ const AUTH_REJECTED: u8 = 0xFF;
 const AUTH_SALT_PREFIX: &[u8] = b"circuitchat-auth-v2";
 const INITIATOR_LABEL: &[u8] = b"circuitchat-auth-v2-initiator";
 const RESPONDER_LABEL: &[u8] = b"circuitchat-auth-v2-responder";
-const INCOMPATIBLE: &str = "the peer may be running an incompatible circuitchat version";
+
+// Sent as the payload of each side's Noise handshake message. 1.x sent empty
+// payloads, so peers older than 2.0 are refused before any session starts.
+const PROTOCOL_MAJOR: u8 = 2;
+const MIN_PEER_MAJOR: u8 = 2;
+const HELLO_PREFIX: &[u8] = b"circuitchat/";
+const OUTDATED_PEER: &str = "the peer is running circuitchat older than 2.0, which is no longer supported for security reasons";
 
 pub struct NoisePeer<T> {
     stream: T,
@@ -27,12 +33,13 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
         let mut initiator = snow::Builder::new(params).build_initiator()?;
 
         let mut out_msg = vec![0u8; 65535];
-        let len = initiator.write_message(&[], &mut out_msg)?;
+        let len = initiator.write_message(&hello(), &mut out_msg)?;
         send_frame(&mut stream, &out_msg[..len]).await?;
 
         let in_msg = recv_frame(&mut stream).await?;
         let mut tmp = vec![0u8; 65535];
-        initiator.read_message(&in_msg, &mut tmp)?;
+        let n = initiator.read_message(&in_msg, &mut tmp)?;
+        check_peer_hello(&tmp[..n])?;
 
         let handshake_hash = initiator.get_handshake_hash().to_vec();
         let fingerprint = crate::fingerprint::derive_fingerprint(&handshake_hash);
@@ -53,10 +60,11 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
 
         let in_msg = recv_frame(&mut stream).await?;
         let mut tmp = vec![0u8; 65535];
-        responder.read_message(&in_msg, &mut tmp)?;
+        let n = responder.read_message(&in_msg, &mut tmp)?;
+        check_peer_hello(&tmp[..n])?;
 
         let mut out_msg = vec![0u8; 65535];
-        let len = responder.write_message(&[], &mut out_msg)?;
+        let len = responder.write_message(&hello(), &mut out_msg)?;
         send_frame(&mut stream, &out_msg[..len]).await?;
 
         let handshake_hash = responder.get_handshake_hash().to_vec();
@@ -140,11 +148,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
     }
 
     pub async fn auth_initiator(&mut self, password: Option<&str>) -> Result<(), Box<dyn Error>> {
-        let flag = self
-            .recv()
-            .await
-            .map_err(|e| format!("could not read auth request ({}); {}", e, INCOMPATIBLE))?;
+        let flag = self.recv().await?;
         match flag.as_slice() {
+            // A peer that skips auth while we expect it could be anyone,
+            // including a man in the middle, so refuse instead of continuing.
+            [AUTH_NONE] if password.is_some() => Err(
+                "the peer did not ask for a password, but you have auth enabled; refusing to connect"
+                    .into(),
+            ),
             [AUTH_NONE] => Ok(()),
             [AUTH_REQUIRED] => {
                 let pw = Zeroizing::new(match password {
@@ -164,7 +175,7 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
                     .map_err(|_| "peer failed authentication")?;
                 Ok(())
             }
-            _ => Err(format!("unexpected auth message; {}", INCOMPATIBLE).into()),
+            _ => Err("unexpected auth message".into()),
         }
     }
 }
@@ -191,6 +202,17 @@ async fn recv_frame<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Vec<u8>, Box
     stream.read_exact(&mut buf).await?;
     Ok(buf)
 }
+fn hello() -> Vec<u8> {
+    [HELLO_PREFIX, &[PROTOCOL_MAJOR]].concat()
+}
+
+fn check_peer_hello(payload: &[u8]) -> Result<(), Box<dyn Error>> {
+    match payload.strip_prefix(HELLO_PREFIX) {
+        Some([major, ..]) if *major >= MIN_PEER_MAJOR => Ok(()),
+        _ => Err(OUTDATED_PEER.into()),
+    }
+}
+
 fn derive_auth_key(
     password: &str,
     handshake_hash: &[u8],
@@ -304,11 +326,56 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn auth_is_skipped_when_responder_has_no_password() {
+    async fn auth_is_skipped_when_neither_side_has_a_password() {
         let (mut init, mut resp) = connected_pair().await;
-        let (i, r) = tokio::join!(init.auth_initiator(Some("pw")), resp.auth_responder(None));
+        let (i, r) = tokio::join!(init.auth_initiator(None), resp.auth_responder(None));
         i.unwrap();
         r.unwrap();
+    }
+
+    #[tokio::test]
+    async fn initiator_with_password_refuses_peer_that_skips_auth() {
+        let (mut init, mut resp) = connected_pair().await;
+        let (i, r) = tokio::join!(init.auth_initiator(Some("pw")), resp.auth_responder(None));
+        assert!(i.is_err());
+        r.unwrap();
+    }
+
+    // Plays the 1.x side of the handshake: empty payloads.
+    fn v1_handshake_state(initiator: bool) -> snow::HandshakeState {
+        let builder = snow::Builder::new(crate::PATTERN.parse().unwrap());
+        if initiator {
+            builder.build_initiator().unwrap()
+        } else {
+            builder.build_responder().unwrap()
+        }
+    }
+
+    #[tokio::test]
+    async fn v1_initiator_is_refused() {
+        let (mut a, b) = tokio::io::duplex(1 << 16);
+        let mut v1 = v1_handshake_state(true);
+        let mut buf = vec![0u8; 1024];
+        let len = v1.write_message(&[], &mut buf).unwrap();
+        send_frame(&mut a, &buf[..len]).await.unwrap();
+
+        let err = NoisePeer::accept(b, crate::PATTERN).await.err().unwrap();
+        assert_eq!(err.to_string(), OUTDATED_PEER);
+    }
+
+    #[tokio::test]
+    async fn v1_responder_is_refused() {
+        let (a, mut b) = tokio::io::duplex(1 << 16);
+        let v1_side = async {
+            let mut v1 = v1_handshake_state(false);
+            let mut buf = vec![0u8; 1024];
+            let msg = recv_frame(&mut b).await.unwrap();
+            v1.read_message(&msg, &mut buf).unwrap();
+            let len = v1.write_message(&[], &mut buf).unwrap();
+            send_frame(&mut b, &buf[..len]).await.unwrap();
+        };
+        let (_, init) = tokio::join!(v1_side, NoisePeer::connect(a, crate::PATTERN));
+        assert_eq!(init.err().unwrap().to_string(), OUTDATED_PEER);
     }
 
     #[tokio::test]
@@ -326,15 +393,6 @@ mod tests {
         let (reply, r) = tokio::join!(replay, resp.auth_responder(Some("pw")));
         assert!(r.is_err());
         assert_eq!(reply, [AUTH_REJECTED]);
-    }
-
-    #[tokio::test]
-    async fn pre_v2_responder_gives_a_clear_error() {
-        let (mut init, mut resp) = connected_pair().await;
-        // 1.x responders sent the auth flag as a raw, unencrypted frame.
-        send_frame(&mut resp.stream, &[0x01]).await.unwrap();
-        let err = init.auth_initiator(Some("pw")).await.unwrap_err();
-        assert!(err.to_string().contains(INCOMPATIBLE), "{}", err);
     }
 
     // Pins the proof derivation. If this fails after a dependency upgrade,
