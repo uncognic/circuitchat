@@ -28,3 +28,7 @@ hex = "0.4.3"
 xxhash-rust = "0.8.15"
 zeroize = "1.8.2"
 tempfile = "3.26.0"
+spake2 = "0.4"
+
+[dev-dependencies]
+rand_chacha = "0.3"

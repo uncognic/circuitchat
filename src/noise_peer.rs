@@ -1,6 +1,6 @@
-use argon2::Argon2;
 use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
+use spake2::{Ed25519Group, Identity, Password, Spake2};
 use std::error::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use zeroize::Zeroizing;
@@ -8,9 +8,10 @@ use zeroize::Zeroizing;
 const AUTH_NONE: u8 = 0x00;
 const AUTH_REQUIRED: u8 = 0x01;
 const AUTH_REJECTED: u8 = 0xFF;
-const AUTH_SALT_PREFIX: &[u8] = b"circuitchat-auth-v2";
-const INITIATOR_LABEL: &[u8] = b"circuitchat-auth-v2-initiator";
-const RESPONDER_LABEL: &[u8] = b"circuitchat-auth-v2-responder";
+const INITIATOR_ID: &[u8] = b"circuitchat/2 initiator ";
+const RESPONDER_ID: &[u8] = b"circuitchat/2 responder ";
+const INITIATOR_LABEL: &[u8] = b"circuitchat-auth-v2-confirm-initiator";
+const RESPONDER_LABEL: &[u8] = b"circuitchat-auth-v2-confirm-responder";
 
 // Sent as the payload of each side's Noise handshake message. 1.x sent empty
 // payloads, so peers older than 2.0 are refused before any session starts.
@@ -122,21 +123,35 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
         Ok(pt)
     }
 
-    // Password auth runs inside the Noise transport. Both proofs are derived
-    // from this session's handshake hash, so they cannot be replayed or
-    // relayed into another session. The initiator proves first; the responder
-    // only sends its proof after checking the initiator's.
+    // Password auth is a SPAKE2 exchange inside the Noise transport. Each
+    // connection gives an attacker at most one password guess: nothing sent
+    // can be checked against guesses offline. Both identities include this
+    // session's handshake hash, so the exchange cannot be relayed into another
+    // session. Each side then proves it derived the same key, initiator first.
     pub async fn auth_responder(&mut self, password: Option<&str>) -> Result<(), Box<dyn Error>> {
         let Some(pw) = password else {
             self.send(&[AUTH_NONE]).await?;
             return Ok(());
         };
         self.send(&[AUTH_REQUIRED]).await?;
-        let key = derive_auth_key(pw, &self.handshake_hash)?;
 
-        let their_proof = self.recv().await?;
+        let (id_a, id_b) = auth_identities(&self.handshake_hash);
+        let (spake, our_msg) =
+            Spake2::<Ed25519Group>::start_b(&Password::new(pw.as_bytes()), &id_a, &id_b);
+        let their_msg = self.recv().await?;
+        self.send(&our_msg).await?;
+
+        let key = match spake.finish(&their_msg) {
+            Ok(k) => Zeroizing::new(k),
+            Err(_) => {
+                self.send(&[AUTH_REJECTED]).await?;
+                return Err("peer sent an invalid auth message".into());
+            }
+        };
+
+        let their_confirm = self.recv().await?;
         if auth_mac(&key, INITIATOR_LABEL)
-            .verify_slice(&their_proof)
+            .verify_slice(&their_confirm)
             .is_err()
         {
             self.send(&[AUTH_REJECTED]).await?;
@@ -162,16 +177,26 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
                     Some(p) => p.to_string(),
                     None => rpassword::prompt_password("peer requires a password: ")?,
                 });
-                let key = derive_auth_key(&pw, &self.handshake_hash)?;
+                let (id_a, id_b) = auth_identities(&self.handshake_hash);
+                let (spake, our_msg) =
+                    Spake2::<Ed25519Group>::start_a(&Password::new(pw.as_bytes()), &id_a, &id_b);
+                self.send(&our_msg).await?;
+
+                let their_msg = self.recv().await?;
+                let key = Zeroizing::new(
+                    spake
+                        .finish(&their_msg)
+                        .map_err(|_| "peer sent an invalid auth message")?,
+                );
                 self.send(&auth_mac(&key, INITIATOR_LABEL).finalize().into_bytes())
                     .await?;
 
-                let their_proof = self.recv().await?;
-                if their_proof == [AUTH_REJECTED] {
-                    return Err("authentication rejected by peer".into());
+                let their_confirm = self.recv().await?;
+                if their_confirm == [AUTH_REJECTED] {
+                    return Err("authentication rejected by peer (wrong password?)".into());
                 }
                 auth_mac(&key, RESPONDER_LABEL)
-                    .verify_slice(&their_proof)
+                    .verify_slice(&their_confirm)
                     .map_err(|_| "peer failed authentication")?;
                 Ok(())
             }
@@ -213,19 +238,14 @@ fn check_peer_hello(payload: &[u8]) -> Result<(), Box<dyn Error>> {
     }
 }
 
-fn derive_auth_key(
-    password: &str,
-    handshake_hash: &[u8],
-) -> Result<Zeroizing<[u8; 32]>, Box<dyn Error>> {
-    let salt = [AUTH_SALT_PREFIX, handshake_hash].concat();
-    let mut key = Zeroizing::new([0u8; 32]);
-    Argon2::default()
-        .hash_password_into(password.as_bytes(), &salt, key.as_mut())
-        .map_err(|e| format!("auth key derivation failed: {}", e))?;
-    Ok(key)
+fn auth_identities(handshake_hash: &[u8]) -> (Identity, Identity) {
+    (
+        Identity::new(&[INITIATOR_ID, handshake_hash].concat()),
+        Identity::new(&[RESPONDER_ID, handshake_hash].concat()),
+    )
 }
 
-fn auth_mac(key: &[u8; 32], label: &[u8]) -> Hmac<Sha256> {
+fn auth_mac(key: &[u8], label: &[u8]) -> Hmac<Sha256> {
     let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
     mac.update(label);
     mac
@@ -378,16 +398,33 @@ mod tests {
         assert_eq!(init.err().unwrap().to_string(), OUTDATED_PEER);
     }
 
+    // Plays an attacker who completed SPAKE2 with the responder in one
+    // session and replays the messages into a second session.
     #[tokio::test]
-    async fn proof_from_another_session_is_rejected() {
-        let (old_init, _old_resp) = connected_pair().await;
-        let old_key = derive_auth_key("pw", &old_init.handshake_hash).unwrap();
-        let stale = auth_mac(&old_key, INITIATOR_LABEL).finalize().into_bytes();
+    async fn auth_messages_from_another_session_are_rejected() {
+        let (mut old_init, mut old_resp) = connected_pair().await;
+        let (recorded, _) = tokio::join!(
+            async {
+                assert_eq!(old_init.recv().await.unwrap(), [AUTH_REQUIRED]);
+                let (id_a, id_b) = auth_identities(&old_init.handshake_hash);
+                let (spake, msg) =
+                    Spake2::<Ed25519Group>::start_a(&Password::new(b"pw"), &id_a, &id_b);
+                old_init.send(&msg).await.unwrap();
+                let key = spake.finish(&old_init.recv().await.unwrap()).unwrap();
+                let confirm = auth_mac(&key, INITIATOR_LABEL).finalize().into_bytes();
+                old_init.send(&confirm).await.unwrap();
+                (msg, confirm)
+            },
+            old_resp.auth_responder(Some("pw"))
+        );
+        let (old_msg, old_confirm) = recorded;
 
         let (mut init, mut resp) = connected_pair().await;
         let replay = async {
             assert_eq!(init.recv().await.unwrap(), [AUTH_REQUIRED]);
-            init.send(&stale).await.unwrap();
+            init.send(&old_msg).await.unwrap();
+            init.recv().await.unwrap();
+            init.send(&old_confirm).await.unwrap();
             init.recv().await.unwrap()
         };
         let (reply, r) = tokio::join!(replay, resp.auth_responder(Some("pw")));
@@ -395,15 +432,48 @@ mod tests {
         assert_eq!(reply, [AUTH_REJECTED]);
     }
 
-    // Pins the proof derivation. If this fails after a dependency upgrade,
-    // password auth breaks between versions.
+    #[tokio::test]
+    async fn auth_rejects_malformed_spake_message() {
+        let (mut init, mut resp) = connected_pair().await;
+        let attacker = async {
+            assert_eq!(init.recv().await.unwrap(), [AUTH_REQUIRED]);
+            init.send(&[0x41; 5]).await.unwrap();
+            init.recv().await.unwrap();
+            init.recv().await.unwrap()
+        };
+        let (reply, r) = tokio::join!(attacker, resp.auth_responder(Some("pw")));
+        assert!(r.is_err());
+        assert_eq!(reply, [AUTH_REJECTED]);
+    }
+
+    // Pins the whole exchange (SPAKE2, identities, confirmation MAC) for fixed
+    // randomness. If this fails after a dependency upgrade, password auth
+    // breaks between versions.
     #[test]
-    fn auth_proof_is_stable() {
-        let key = derive_auth_key("hunter2", &[0x11; 32]).unwrap();
-        let proof = auth_mac(&key, INITIATOR_LABEL).finalize().into_bytes();
+    fn auth_exchange_is_stable() {
+        use rand_chacha::ChaCha20Rng;
+        use rand_chacha::rand_core::SeedableRng;
+
+        let (id_a, id_b) = auth_identities(&[0x11; 32]);
+        let pw = Password::new(b"hunter2");
+        let (a, msg_a) = Spake2::<Ed25519Group>::start_a_with_rng(
+            &pw,
+            &id_a,
+            &id_b,
+            ChaCha20Rng::from_seed([1; 32]),
+        );
+        let (b, msg_b) = Spake2::<Ed25519Group>::start_b_with_rng(
+            &pw,
+            &id_a,
+            &id_b,
+            ChaCha20Rng::from_seed([2; 32]),
+        );
+        let key_a = a.finish(&msg_b).unwrap();
+        assert_eq!(key_a, b.finish(&msg_a).unwrap());
+        let confirm = auth_mac(&key_a, INITIATOR_LABEL).finalize().into_bytes();
         assert_eq!(
-            hex::encode(proof),
-            "1581a1760ecdb1ec3b741588589e337c141d4f0977cc7f3d8c43f4d1c6239eb8"
+            hex::encode(confirm),
+            "96dcd3b21e288d0493fff99b775ff8dbe6c468160792fe04a9e557a790077f81"
         );
     }
 }
