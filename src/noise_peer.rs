@@ -3,11 +3,21 @@ use hmac::{Hmac, KeyInit, Mac};
 use sha2::Sha256;
 use std::error::Error;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use zeroize::Zeroizing;
+
+const AUTH_NONE: u8 = 0x00;
+const AUTH_REQUIRED: u8 = 0x01;
+const AUTH_REJECTED: u8 = 0xFF;
+const AUTH_SALT_PREFIX: &[u8] = b"circuitchat-auth-v2";
+const INITIATOR_LABEL: &[u8] = b"circuitchat-auth-v2-initiator";
+const RESPONDER_LABEL: &[u8] = b"circuitchat-auth-v2-responder";
+const INCOMPATIBLE: &str = "the peer may be running an incompatible circuitchat version";
 
 pub struct NoisePeer<T> {
     stream: T,
     transport: snow::TransportState,
     read_buf: Vec<u8>,
+    handshake_hash: Vec<u8>,
     pub session_fingerprint: String,
 }
 
@@ -24,14 +34,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
         let mut tmp = vec![0u8; 65535];
         initiator.read_message(&in_msg, &mut tmp)?;
 
-        let hash = initiator.get_handshake_hash();
-        let fingerprint = crate::fingerprint::derive_fingerprint(hash);
+        let handshake_hash = initiator.get_handshake_hash().to_vec();
+        let fingerprint = crate::fingerprint::derive_fingerprint(&handshake_hash);
 
         let transport = initiator.into_transport_mode()?;
         Ok(NoisePeer {
             stream,
             transport,
             read_buf: Vec::new(),
+            handshake_hash,
             session_fingerprint: fingerprint,
         })
     }
@@ -48,14 +59,15 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
         let len = responder.write_message(&[], &mut out_msg)?;
         send_frame(&mut stream, &out_msg[..len]).await?;
 
-        let hash = responder.get_handshake_hash();
-        let fingerprint = crate::fingerprint::derive_fingerprint(hash);
+        let handshake_hash = responder.get_handshake_hash().to_vec();
+        let fingerprint = crate::fingerprint::derive_fingerprint(&handshake_hash);
 
         let transport = responder.into_transport_mode()?;
         Ok(NoisePeer {
             stream,
             transport,
             read_buf: Vec::new(),
+            handshake_hash,
             session_fingerprint: fingerprint,
         })
     }
@@ -102,46 +114,57 @@ impl<T: AsyncRead + AsyncWrite + Unpin> NoisePeer<T> {
         Ok(pt)
     }
 
+    // Password auth runs inside the Noise transport. Both proofs are derived
+    // from this session's handshake hash, so they cannot be replayed or
+    // relayed into another session. The initiator proves first; the responder
+    // only sends its proof after checking the initiator's.
     pub async fn auth_responder(&mut self, password: Option<&str>) -> Result<(), Box<dyn Error>> {
-        if let Some(pw) = password {
-            send_frame(&mut self.stream, &[0x01]).await?;
-            let their_proof = recv_frame(&mut self.stream).await?;
-            if their_proof != derive_proof(pw, "circuitchat-auth-initiator") {
-                send_frame(&mut self.stream, &[0xFF]).await?;
-                return Err("peer failed authentication".into());
-            }
-            send_frame(
-                &mut self.stream,
-                &derive_proof(pw, "circuitchat-auth-responder"),
-            )
-            .await?;
-        } else {
-            send_frame(&mut self.stream, &[0x00]).await?;
+        let Some(pw) = password else {
+            self.send(&[AUTH_NONE]).await?;
+            return Ok(());
+        };
+        self.send(&[AUTH_REQUIRED]).await?;
+        let key = derive_auth_key(pw, &self.handshake_hash)?;
+
+        let their_proof = self.recv().await?;
+        if auth_mac(&key, INITIATOR_LABEL)
+            .verify_slice(&their_proof)
+            .is_err()
+        {
+            self.send(&[AUTH_REJECTED]).await?;
+            return Err("peer failed authentication".into());
         }
+        self.send(&auth_mac(&key, RESPONDER_LABEL).finalize().into_bytes())
+            .await?;
         Ok(())
     }
 
     pub async fn auth_initiator(&mut self, password: Option<&str>) -> Result<(), Box<dyn Error>> {
-        let flag = recv_frame(&mut self.stream).await?;
-        match flag.first() {
-            Some(&0x00) => Ok(()),
-            Some(&0x01) => {
-                let pw = match password {
+        let flag = self
+            .recv()
+            .await
+            .map_err(|e| format!("could not read auth request ({}); {}", e, INCOMPATIBLE))?;
+        match flag.as_slice() {
+            [AUTH_NONE] => Ok(()),
+            [AUTH_REQUIRED] => {
+                let pw = Zeroizing::new(match password {
                     Some(p) => p.to_string(),
                     None => rpassword::prompt_password("peer requires a password: ")?,
-                };
-                let our_proof = derive_proof(&pw, "circuitchat-auth-initiator");
-                send_frame(&mut self.stream, &our_proof).await?;
-                let their_proof = recv_frame(&mut self.stream).await?;
-                if their_proof == [0xFF] {
+                });
+                let key = derive_auth_key(&pw, &self.handshake_hash)?;
+                self.send(&auth_mac(&key, INITIATOR_LABEL).finalize().into_bytes())
+                    .await?;
+
+                let their_proof = self.recv().await?;
+                if their_proof == [AUTH_REJECTED] {
                     return Err("authentication rejected by peer".into());
                 }
-                if their_proof != derive_proof(&pw, "circuitchat-auth-responder") {
-                    return Err("peer failed authentication".into());
-                }
+                auth_mac(&key, RESPONDER_LABEL)
+                    .verify_slice(&their_proof)
+                    .map_err(|_| "peer failed authentication")?;
                 Ok(())
             }
-            _ => Err("unexpected auth frame".into()),
+            _ => Err(format!("unexpected auth message; {}", INCOMPATIBLE).into()),
         }
     }
 }
@@ -168,16 +191,22 @@ async fn recv_frame<R: AsyncRead + Unpin>(stream: &mut R) -> Result<Vec<u8>, Box
     stream.read_exact(&mut buf).await?;
     Ok(buf)
 }
-fn derive_proof(password: &str, label: &str) -> Vec<u8> {
-    let salt = b"circuitchat-v1-auth-salt";
-    let mut key = [0u8; 32];
+fn derive_auth_key(
+    password: &str,
+    handshake_hash: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, Box<dyn Error>> {
+    let salt = [AUTH_SALT_PREFIX, handshake_hash].concat();
+    let mut key = Zeroizing::new([0u8; 32]);
     Argon2::default()
-        .hash_password_into(password.as_bytes(), salt, &mut key)
-        .expect("argon2 failed");
+        .hash_password_into(password.as_bytes(), &salt, key.as_mut())
+        .map_err(|e| format!("auth key derivation failed: {}", e))?;
+    Ok(key)
+}
 
-    let mut mac = Hmac::<Sha256>::new_from_slice(&key).unwrap();
-    mac.update(label.as_bytes());
-    mac.finalize().into_bytes().to_vec()
+fn auth_mac(key: &[u8; 32], label: &[u8]) -> Hmac<Sha256> {
+    let mut mac = Hmac::<Sha256>::new_from_slice(key).expect("HMAC accepts any key length");
+    mac.update(label);
+    mac
 }
 
 #[cfg(test)]
@@ -282,14 +311,41 @@ mod tests {
         r.unwrap();
     }
 
-    // Pins the current proof derivation. If this fails after a dependency
-    // upgrade, password auth breaks between old and new versions.
+    #[tokio::test]
+    async fn proof_from_another_session_is_rejected() {
+        let (old_init, _old_resp) = connected_pair().await;
+        let old_key = derive_auth_key("pw", &old_init.handshake_hash).unwrap();
+        let stale = auth_mac(&old_key, INITIATOR_LABEL).finalize().into_bytes();
+
+        let (mut init, mut resp) = connected_pair().await;
+        let replay = async {
+            assert_eq!(init.recv().await.unwrap(), [AUTH_REQUIRED]);
+            init.send(&stale).await.unwrap();
+            init.recv().await.unwrap()
+        };
+        let (reply, r) = tokio::join!(replay, resp.auth_responder(Some("pw")));
+        assert!(r.is_err());
+        assert_eq!(reply, [AUTH_REJECTED]);
+    }
+
+    #[tokio::test]
+    async fn pre_v2_responder_gives_a_clear_error() {
+        let (mut init, mut resp) = connected_pair().await;
+        // 1.x responders sent the auth flag as a raw, unencrypted frame.
+        send_frame(&mut resp.stream, &[0x01]).await.unwrap();
+        let err = init.auth_initiator(Some("pw")).await.unwrap_err();
+        assert!(err.to_string().contains(INCOMPATIBLE), "{}", err);
+    }
+
+    // Pins the proof derivation. If this fails after a dependency upgrade,
+    // password auth breaks between versions.
     #[test]
     fn auth_proof_is_stable() {
-        let proof = derive_proof("hunter2", "circuitchat-auth-initiator");
+        let key = derive_auth_key("hunter2", &[0x11; 32]).unwrap();
+        let proof = auth_mac(&key, INITIATOR_LABEL).finalize().into_bytes();
         assert_eq!(
             hex::encode(proof),
-            "691f2fd60f4632948f2fdf7abc633df21334a2506d66ea9c0cb7b5935851b820"
+            "1581a1760ecdb1ec3b741588589e337c141d4f0977cc7f3d8c43f4d1c6239eb8"
         );
     }
 }

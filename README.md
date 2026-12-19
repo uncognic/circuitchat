@@ -11,7 +11,7 @@ p2p encrypted messaging over tor in rust. creates ephemeral onion services for c
 - tor - uses [Arti](https://gitlab.torproject.org/tpo/core/arti)
 - e2ee - every session uses `Noise_NN_25519_ChaChaPoly_BLAKE2s`
 - forward secrecy - ephemeral Noise keys mean past sessions cannot be decrypted even if local data is later compromised
-- mutual auth - optional shared password for session authentication (hmac-sha256 over an argon2-derived key)
+- mutual auth - optional shared password, checked inside the encrypted session with proofs bound to that session (hmac-sha256 over an argon2id key salted with the handshake hash)
 - file transfer - send and receive files
 - encrypted history - optionally persist messages in a local SQLite database encrypted per-message with XChaCha20-Poly1305
 - bridge support - configure tor bridges for use in censored networks
