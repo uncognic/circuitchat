@@ -120,7 +120,7 @@ impl Storage {
     pub fn load_history(&self) -> Result<Vec<Message>, Box<dyn Error>> {
         let mut stmt = self
             .conn
-            .prepare("SELECT direction, content, timestamp FROM messages ORDER BY timestamp ASC")?;
+            .prepare("SELECT direction, content, timestamp FROM messages ORDER BY timestamp ASC, id ASC")?;
 
         let rows: Vec<(String, Vec<u8>, i64)> = stmt
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
@@ -155,7 +155,7 @@ impl Storage {
     }
     pub fn search_history(&self, term: &str) -> Result<Vec<Message>, Box<dyn Error>> {
     let mut statement = self.conn.prepare(
-        "SELECT direction, content, timestamp FROM messages ORDER BY timestamp ASC"
+        "SELECT direction, content, timestamp FROM messages ORDER BY timestamp ASC, id ASC"
     )?;
 
     let rows: Vec<(String, Vec<u8>, i64)> = statement
