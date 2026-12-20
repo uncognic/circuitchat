@@ -17,6 +17,7 @@ use tor_hsservice::status::State;
 mod cli;
 mod files;
 mod fingerprint;
+mod launcher;
 mod noise_peer;
 mod paths;
 mod prefs;
@@ -1216,51 +1217,42 @@ fn prompt_secret(prompt: &str, confirm: bool) -> Result<String, Box<dyn Error>> 
     Ok(secret)
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let opts = match cli::parse(&args) {
-        Ok(cli::Command::Run(opts)) => opts,
-        Ok(cli::Command::Help) => {
-            println!("{}", cli::USAGE);
-            return Ok(());
-        }
-        Ok(cli::Command::Version) => {
-            println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
-            return Ok(());
-        }
-        Ok(cli::Command::ListProfiles) => {
-            let names = paths::list_profiles()?;
-            if names.is_empty() {
-                println!("no profiles yet: create one with --profile <name>");
-            }
-            for name in names {
-                println!("{}", name);
-            }
-            return Ok(());
-        }
-        Ok(cli::Command::Reset { profile }) => {
-            if let Err(e) = reset(profile.as_deref()) {
-                eprintln!("reset failed: {}", e);
-                process::exit(1);
-            }
-            println!("reset complete");
-            return Ok(());
-        }
-        Err(e) => {
-            eprintln!("{}\n\n{}", e, cli::USAGE);
-            process::exit(2);
-        }
-    };
+/// The profiles on disk, for the start screen.
+struct DiskProfiles;
 
-    println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
-    warn_about_legacy_files();
-    match paths::migrate_2_1_layout() {
-        Ok(Some(dir)) => println!("moved your saved identity and history to the default profile: {}", dir.display()),
-        Ok(None) => {}
-        Err(e) => eprintln!("warning: could not move 2.1 data into the default profile: {}", e),
+impl launcher::Profiles for DiskProfiles {
+    type Store = Storage;
+
+    fn list(&self) -> Vec<String> {
+        paths::list_profiles().unwrap_or_default()
     }
 
+    fn open(&self, name: &str, passphrase: &str) -> Result<(Storage, Option<String>), String> {
+        let db = paths::profile_db_path(name).map_err(|e| e.to_string())?;
+        let storage = Storage::open(db, passphrase).map_err(|e| e.to_string())?;
+        let peer = prefs::Prefs::load(&storage).peer;
+        Ok((storage, peer))
+    }
+
+    fn delete(&self, name: &str) -> Result<(), String> {
+        let dir = paths::profile_dir(name).map_err(|e| e.to_string())?;
+        std::fs::remove_dir_all(dir).map_err(|e| e.to_string())
+    }
+}
+
+/// What a session needs, from the command line or the start screen.
+struct Session {
+    mode: cli::Mode,
+    profile: Option<String>,
+    storage: Option<Storage>,
+    /// None to chat without a session password.
+    password: Option<String>,
+    bridges: Vec<String>,
+    no_bridges: bool,
+    timeout_mins: u64,
+}
+
+fn session_from_flags(opts: cli::Options) -> Result<Session, Box<dyn Error>> {
     let storage = if let Some(ref name) = opts.profile {
         let db = paths::profile_db_path(name)?;
         let first_run = !db.exists();
@@ -1275,7 +1267,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
 
-    let auth_password = if opts.auth {
+    let password = if opts.auth {
         Some(prompt_secret("session password", false).map_err(|e| {
             format!("{} (use --no-auth to chat without a password)", e)
         })?)
@@ -1283,25 +1275,116 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
 
+    Ok(Session {
+        mode: opts.mode,
+        profile: opts.profile,
+        storage,
+        password,
+        bridges: opts.bridges,
+        no_bridges: opts.no_bridges,
+        timeout_mins: opts.timeout_mins,
+    })
+}
+
+fn session_from_start_screen(start: launcher::Start<Storage>) -> Session {
+    let (profile, storage) = match start.profile {
+        Some(opened) => (Some(opened.name), Some(opened.store)),
+        None => (None, None),
+    };
+    Session {
+        mode: start.mode,
+        profile,
+        storage,
+        password: start.password,
+        bridges: Vec::new(),
+        no_bridges: false,
+        timeout_mins: 0,
+    }
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn Error>> {
+    let args: Vec<String> = env::args().skip(1).collect();
+    let command = match cli::parse(&args) {
+        Ok(cli::Command::Help) => {
+            println!("{}", cli::USAGE);
+            return Ok(());
+        }
+        Ok(cli::Command::Version) => {
+            println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(cli::Command::ListProfiles) => {
+            let names = paths::list_profiles()?;
+            if names.is_empty() {
+                println!("no profiles yet: create one with --profile <name>, or run circuitchat without arguments");
+            }
+            for name in names {
+                println!("{}", name);
+            }
+            return Ok(());
+        }
+        Ok(cli::Command::Reset { profile }) => {
+            if let Err(e) = reset(profile.as_deref()) {
+                eprintln!("reset failed: {}", e);
+                process::exit(1);
+            }
+            println!("reset complete");
+            return Ok(());
+        }
+        Ok(command) => command,
+        Err(e) => {
+            eprintln!("{}\n\n{}", e, cli::USAGE);
+            process::exit(2);
+        }
+    };
+
+    println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
+    warn_about_legacy_files();
+    match paths::migrate_2_1_layout() {
+        Ok(Some(dir)) => println!("moved your saved identity and history to the default profile: {}", dir.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("warning: could not move 2.1 data into the default profile: {}", e),
+    }
+
+    let session = match command {
+        cli::Command::Run(opts) => session_from_flags(opts)?,
+        _ => match launcher::run(DiskProfiles)? {
+            Some(start) => session_from_start_screen(start),
+            None => return Ok(()),
+        },
+    };
+
     // With a profile, bridges given on the command line replace the saved
     // ones, --no-bridges forgets them, and otherwise the saved ones are used.
-    let bridges = match storage {
+    // The address it connects to is remembered for the start screen.
+    let bridges = match session.storage {
         Some(ref s) => {
             let mut saved = prefs::Prefs::load(s);
-            if !opts.bridges.is_empty() || opts.no_bridges {
-                if saved.bridges != opts.bridges {
-                    saved.bridges = opts.bridges.clone();
-                    saved.save(s)?;
+            let mut changed = false;
+            if !session.bridges.is_empty() || session.no_bridges {
+                if saved.bridges != session.bridges {
+                    saved.bridges = session.bridges.clone();
+                    changed = true;
                 }
             } else if !saved.bridges.is_empty() {
                 println!("using saved bridges (--no-bridges to stop)");
             }
+            if let cli::Mode::Initiate(ref peer) = session.mode {
+                if saved.peer.as_deref() != Some(peer.as_str()) {
+                    saved.peer = Some(peer.clone());
+                    changed = true;
+                }
+            }
+            if changed {
+                saved.save(s)?;
+            }
             saved.bridges
         }
-        None => opts.bridges.clone(),
+        None => session.bridges.clone(),
     };
 
-    let (tor_config, _ephemeral_dir) = build_tor_config(opts.profile.as_deref(), &bridges)?;
+    let (tor_config, _ephemeral_dir) = build_tor_config(session.profile.as_deref(), &bridges)?;
 
     println!("bootstrapping tor...");
     if bridges.is_empty() {
@@ -1318,27 +1401,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("(note: tor bootstrap was fast, probably using cached tor state)");
     }
 
-    match opts.mode {
+    let auth_enabled = session.password.is_some();
+    let password = session.password.unwrap_or_default();
+    match session.mode {
         cli::Mode::Initiate(ref peer) => {
-            run_initiator(
-                &tor,
-                peer,
-                storage,
-                opts.auth,
-                auth_password.unwrap_or_default(),
-                opts.timeout_mins,
-            )
-            .await?;
+            run_initiator(&tor, peer, session.storage, auth_enabled, password, session.timeout_mins).await?;
         }
         cli::Mode::Listen => {
-            run_responder(
-                &tor,
-                storage,
-                opts.auth,
-                auth_password.unwrap_or_default(),
-                opts.timeout_mins,
-            )
-            .await?;
+            run_responder(&tor, session.storage, auth_enabled, password, session.timeout_mins).await?;
         }
     }
 

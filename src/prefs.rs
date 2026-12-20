@@ -7,6 +7,7 @@
 //!
 //!     settings typing=1 receipts=0 message_sound=0 mention_sound=1
 //!     bridge <bridge line>
+//!     peer <onion address last connected to>
 
 use crate::storage::Storage;
 use crate::tui::Settings;
@@ -15,6 +16,9 @@ use crate::tui::Settings;
 pub struct Prefs {
     pub settings: Settings,
     pub bridges: Vec<String>,
+    /// The address this profile last connected to, offered by the start
+    /// screen. Encrypted like everything else in the profile.
+    pub peer: Option<String>,
 }
 
 impl Prefs {
@@ -41,6 +45,11 @@ impl Prefs {
             out.push_str(line);
             out.push('\n');
         }
+        if let Some(ref peer) = self.peer {
+            out.push_str("peer ");
+            out.push_str(peer);
+            out.push('\n');
+        }
         out
     }
 
@@ -61,6 +70,8 @@ impl Prefs {
                         _ => {}
                     }
                 }
+            } else if let Some(peer) = line.strip_prefix("peer ") {
+                prefs.peer = crate::cli::normalize_onion(peer).ok();
             } else if let Some(bridge) = line.strip_prefix("bridge ") {
                 if !bridge.trim().is_empty() {
                     prefs.bridges.push(bridge.to_string());
@@ -88,6 +99,7 @@ mod tests {
                 "192.0.2.1:443 4352E58420E68F5F40BF7C74FADDCCD9D1349413".into(),
                 "obfs4 192.0.2.2:80 0123 cert=abc iat-mode=0".into(),
             ],
+            peer: Some("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion".into()),
         };
         assert_eq!(Prefs::decode(&prefs.encode()), prefs);
     }

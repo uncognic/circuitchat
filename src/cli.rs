@@ -3,7 +3,8 @@
 //! private default.
 
 pub const USAGE: &str = "\
-usage: circuitchat (listen | initiate <onion_addr>) [options]
+usage: circuitchat                  (start screen: pick a profile)
+       circuitchat (listen | initiate <onion_addr>) [options]
        circuitchat --profiles | --reset [--profile <name>] | --version | --help
 
 options:
@@ -39,6 +40,8 @@ pub struct Options {
 
 #[derive(Debug, PartialEq)]
 pub enum Command {
+    /// No arguments: show the start screen.
+    Launch,
     Run(Options),
     ListProfiles,
     Reset { profile: Option<String> },
@@ -46,8 +49,31 @@ pub enum Command {
     Help,
 }
 
+/// Checks a v3 onion address and puts it in the form Tor expects: lower
+/// case, with ".onion". A mistyped address would otherwise be retried
+/// forever, since it looks just like an offline peer.
+pub fn normalize_onion(addr: &str) -> Result<String, String> {
+    let addr = addr.trim().to_ascii_lowercase();
+    let name = addr.strip_suffix(".onion").unwrap_or(&addr);
+    let valid = name.len() == 56
+        && name
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || ('2'..='7').contains(&c));
+    if valid {
+        Ok(format!("{}.onion", name))
+    } else {
+        Err(format!(
+            "'{}' is not an onion address: expected 56 letters and digits 2-7, ending in .onion",
+            addr
+        ))
+    }
+}
+
 /// Parses the arguments after the program name.
 pub fn parse(args: &[String]) -> Result<Command, String> {
+    if args.is_empty() {
+        return Ok(Command::Launch);
+    }
     let mut mode = None;
     let mut profile: Option<String> = None;
     let mut persist = false;
@@ -92,7 +118,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "listen" if mode.is_none() => mode = Some(Mode::Listen),
             "initiate" if mode.is_none() => {
                 let addr = iter.next().ok_or("initiate needs the peer's onion address")?;
-                mode = Some(Mode::Initiate(addr.clone()));
+                mode = Some(Mode::Initiate(normalize_onion(addr)?));
             }
             other => return Err(format!("unexpected argument: {}", other)),
         }
@@ -138,6 +164,8 @@ mod tests {
         parse(&args)
     }
 
+    const ADDR: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+
     fn run(s: &str) -> Options {
         match parse_str(s) {
             Ok(Command::Run(o)) => o,
@@ -158,8 +186,8 @@ mod tests {
 
     #[test]
     fn flags_can_come_before_or_after_the_mode() {
-        let o = run("--persist initiate abc.onion --no-auth --timeout 15");
-        assert_eq!(o.mode, Mode::Initiate("abc.onion".into()));
+        let o = run("--persist initiate pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion --no-auth --timeout 15");
+        assert_eq!(o.mode, Mode::Initiate(ADDR.into()));
         assert_eq!(o.profile.as_deref(), Some("default"));
         assert!(!o.auth);
         assert_eq!(o.timeout_mins, 15);
@@ -200,8 +228,24 @@ mod tests {
     }
 
     #[test]
+    fn onion_addresses_are_checked_and_normalized() {
+        assert_eq!(normalize_onion(ADDR), Ok(ADDR.into()));
+        assert_eq!(normalize_onion(" PG6MMJIYJMCRSSLVYKFWNNTLARU7P5SVN6Y2YMMJU6NUBXNDF4PSCRYD "), Ok(ADDR.into()));
+        assert_eq!(normalize_onion("pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd"), Ok(ADDR.into()));
+        for bad in ["", "abc.onion", "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscry.onion", "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscry1.onion", "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.com"] {
+            assert!(normalize_onion(bad).is_err(), "{}", bad);
+        }
+        assert!(parse_str("initiate abc.onion").is_err());
+    }
+
+    #[test]
+    fn no_arguments_opens_the_start_screen() {
+        assert_eq!(parse_str(""), Ok(Command::Launch));
+    }
+
+    #[test]
     fn errors() {
-        assert!(parse_str("").is_err());
+        assert!(parse_str("--no-auth").is_err());
         assert!(parse_str("initiate").is_err());
         assert!(parse_str("listen --timeout").is_err());
         assert!(parse_str("listen --timeout soon").is_err());

@@ -19,6 +19,9 @@ p2p encrypted messaging over tor in rust. creates ephemeral onion services for c
 
 
 ## Quick start
+run `circuitchat` without arguments for the start screen: pick a profile or a temporary session, then listen or connect. a profile remembers the address it last connected to.
+
+or use the command line:
 ```
 circuitchat listen                  # prints your onion address: give it to your peer
 circuitchat initiate <onion_addr>   # connect to a peer's address
@@ -32,7 +35,8 @@ circuitchat --profiles              # list your profiles
 ```
 
 ```
-usage: circuitchat (listen | initiate <onion_addr>) [options]
+usage: circuitchat                  (start screen: pick a profile)
+       circuitchat (listen | initiate <onion_addr>) [options]
        circuitchat --profiles | --reset [--profile <name>] | --version | --help
 
 options:
