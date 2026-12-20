@@ -49,8 +49,8 @@ pub struct Storage {
 }
 
 impl Storage {
-    pub fn open(passphrase: &str) -> Result<Self, Box<dyn Error>> {
-        Self::open_at(db_path()?, passphrase)
+    pub fn open(db_path: PathBuf, passphrase: &str) -> Result<Self, Box<dyn Error>> {
+        Self::open_at(db_path, passphrase)
     }
 
     fn open_at(db_path: PathBuf, passphrase: &str) -> Result<Self, Box<dyn Error>> {
@@ -237,9 +237,6 @@ pub fn clear_history(storage: Option<Storage>) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
-pub fn db_path() -> Result<PathBuf, Box<dyn Error>> {
-    crate::paths::db_path()
-}
 
 pub struct Message {
     pub direction: MessageDirection,

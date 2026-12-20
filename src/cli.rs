@@ -4,18 +4,21 @@
 
 pub const USAGE: &str = "\
 usage: circuitchat (listen | initiate <onion_addr>) [options]
-       circuitchat --reset | --version | --help
+       circuitchat --profiles | --reset [--profile <name>] | --version | --help
 
 options:
-  --persist          keep your onion address, encrypted history, settings and
-                     bridges between runs
+  --profile <name>   use a saved profile: its own onion address, encrypted
+                     history, settings and bridges (created on first use)
+  --persist          same as --profile default
   --no-auth          don't use a session password
   --bridge <line>    connect to tor through a bridge (repeat for more bridges);
-                     with --persist, replaces the saved bridges
-  --no-bridges       don't use saved bridges, and forget them
+                     with a profile, replaces its saved bridges
+  --no-bridges       don't use a profile's saved bridges, and forget them
   --timeout <mins>   end the session with a secure wipe after <mins> minutes
 
---reset deletes your saved history, settings and tor state.";
+without a profile the session is temporary: nothing is saved.
+--profiles lists your profiles. --reset deletes all profiles and tor's
+cache, or with --profile, just that profile.";
 
 #[derive(Debug, PartialEq)]
 pub enum Mode {
@@ -26,7 +29,8 @@ pub enum Mode {
 #[derive(Debug, PartialEq)]
 pub struct Options {
     pub mode: Mode,
-    pub persist: bool,
+    /// None for a temporary session.
+    pub profile: Option<String>,
     pub auth: bool,
     pub bridges: Vec<String>,
     pub no_bridges: bool,
@@ -36,7 +40,8 @@ pub struct Options {
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Run(Options),
-    Reset,
+    ListProfiles,
+    Reset { profile: Option<String> },
     Version,
     Help,
 }
@@ -44,19 +49,33 @@ pub enum Command {
 /// Parses the arguments after the program name.
 pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut mode = None;
+    let mut profile: Option<String> = None;
     let mut persist = false;
     let mut auth = true;
     let mut bridges = Vec::new();
     let mut no_bridges = false;
     let mut timeout_mins = 0;
+    let mut reset = false;
+    let mut list = false;
 
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {
         match arg.as_str() {
             "--help" | "-h" => return Ok(Command::Help),
             "--version" | "-V" => return Ok(Command::Version),
-            "--reset" => return Ok(Command::Reset),
+            "--reset" => reset = true,
+            "--profiles" => list = true,
             "--persist" => persist = true,
+            "--profile" => {
+                let name = iter.next().ok_or("--profile needs a name")?;
+                if !crate::paths::is_valid_profile_name(name) {
+                    return Err(format!(
+                        "invalid profile name '{}': use up to 32 letters, digits, - or _",
+                        name
+                    ));
+                }
+                profile = Some(name.clone());
+            }
             "--no-auth" => auth = false,
             "--no-bridges" => no_bridges = true,
             "--bridge" => {
@@ -79,13 +98,30 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         }
     }
 
+    if persist && profile.is_none() {
+        profile = Some(crate::paths::DEFAULT_PROFILE.to_string());
+    }
+    if reset || list {
+        if mode.is_some() {
+            return Err("--reset and --profiles cannot be combined with listen or initiate".into());
+        }
+        if reset && list {
+            return Err("--reset and --profiles cannot be used together".into());
+        }
+        return Ok(if reset {
+            Command::Reset { profile }
+        } else {
+            Command::ListProfiles
+        });
+    }
+
     let mode = mode.ok_or("choose listen or initiate")?;
     if no_bridges && !bridges.is_empty() {
         return Err("--bridge and --no-bridges cannot be used together".into());
     }
     Ok(Command::Run(Options {
         mode,
-        persist,
+        profile,
         auth,
         bridges,
         no_bridges,
@@ -113,7 +149,7 @@ mod tests {
     fn defaults_are_private() {
         let o = run("listen");
         assert_eq!(o.mode, Mode::Listen);
-        assert!(!o.persist);
+        assert_eq!(o.profile, None);
         assert!(o.auth);
         assert!(o.bridges.is_empty());
         assert!(!o.no_bridges);
@@ -124,7 +160,7 @@ mod tests {
     fn flags_can_come_before_or_after_the_mode() {
         let o = run("--persist initiate abc.onion --no-auth --timeout 15");
         assert_eq!(o.mode, Mode::Initiate("abc.onion".into()));
-        assert!(o.persist);
+        assert_eq!(o.profile.as_deref(), Some("default"));
         assert!(!o.auth);
         assert_eq!(o.timeout_mins, 15);
     }
@@ -142,8 +178,23 @@ mod tests {
     }
 
     #[test]
+    fn profiles() {
+        assert_eq!(run("listen --profile alice").profile.as_deref(), Some("alice"));
+        assert_eq!(run("listen --persist --profile alice").profile.as_deref(), Some("alice"));
+        assert_eq!(parse_str("--profiles"), Ok(Command::ListProfiles));
+        assert_eq!(
+            parse_str("--reset --profile alice"),
+            Ok(Command::Reset { profile: Some("alice".into()) })
+        );
+        assert!(parse_str("listen --profile ../evil").is_err());
+        assert!(parse_str("listen --profile").is_err());
+        assert!(parse_str("--reset listen").is_err());
+        assert!(parse_str("--reset --profiles").is_err());
+    }
+
+    #[test]
     fn standalone_commands() {
-        assert_eq!(parse_str("--reset"), Ok(Command::Reset));
+        assert_eq!(parse_str("--reset"), Ok(Command::Reset { profile: None }));
         assert_eq!(parse_str("--version"), Ok(Command::Version));
         assert_eq!(parse_str("listen --help"), Ok(Command::Help));
     }

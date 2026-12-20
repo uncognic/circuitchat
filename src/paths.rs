@@ -1,8 +1,10 @@
 //! Where circuitchat keeps files on disk.
 //!
-//! Nothing is written unless it has to be: the data directory is only used
-//! with --persist, and the files directory only when you receive or export
-//! files.
+//! Nothing is written unless it has to be. A profile (--profile, or
+//! --persist for the "default" profile) keeps its own onion address,
+//! encrypted history, settings and bridges in its own folder. Tor's
+//! directory cache is public data shared by all profiles. The files
+//! directory is only used when you receive or export files.
 
 use directories::{ProjectDirs, UserDirs};
 use std::error::Error;
@@ -13,23 +15,105 @@ fn project_dirs() -> Result<ProjectDirs, Box<dyn Error>> {
         .ok_or_else(|| "could not determine your home directory".into())
 }
 
-/// Encrypted history and Tor state, used only with --persist.
+/// Holds the profiles.
 /// Linux: ~/.local/share/circuitchat, Windows: %LOCALAPPDATA%\circuitchat\data,
 /// macOS: ~/Library/Application Support/circuitchat.
 pub fn data_dir() -> Result<PathBuf, Box<dyn Error>> {
     Ok(project_dirs()?.data_local_dir().to_path_buf())
 }
 
-pub fn db_path() -> Result<PathBuf, Box<dyn Error>> {
-    Ok(data_dir()?.join("circuitchat.db"))
+pub const DEFAULT_PROFILE: &str = "default";
+
+/// Profile names become folder names, so only allow characters that are
+/// safe everywhere and cannot point outside the profiles folder.
+pub fn is_valid_profile_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 32
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
-pub fn tor_state_dir() -> Result<PathBuf, Box<dyn Error>> {
-    Ok(data_dir()?.join("state"))
+pub fn profiles_dir() -> Result<PathBuf, Box<dyn Error>> {
+    Ok(data_dir()?.join("profiles"))
 }
 
+pub fn profile_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    if !is_valid_profile_name(name) {
+        return Err(format!(
+            "invalid profile name '{}': use up to 32 letters, digits, - or _",
+            name
+        )
+        .into());
+    }
+    Ok(profiles_dir()?.join(name))
+}
+
+pub fn profile_db_path(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(profile_dir(name)?.join("circuitchat.db"))
+}
+
+/// Tor state: guard relays and the onion service key, i.e. the address.
+pub fn profile_tor_state_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(profile_dir(name)?.join("state"))
+}
+
+/// Names of existing profiles, sorted.
+pub fn list_profiles() -> Result<Vec<String>, Box<dyn Error>> {
+    list_profiles_in(&profiles_dir()?)
+}
+
+fn list_profiles_in(dir: &std::path::Path) -> Result<Vec<String>, Box<dyn Error>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut names: Vec<String> = std::fs::read_dir(dir)?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .filter_map(|e| e.file_name().into_string().ok())
+        .filter(|n| is_valid_profile_name(n))
+        .collect();
+    names.sort();
+    Ok(names)
+}
+
+/// Tor's directory cache: the public list of relays. Shared by all
+/// profiles, and by temporary sessions with --keep-tor-cache.
+/// Linux: ~/.cache/circuitchat, Windows: %LOCALAPPDATA%\circuitchat\cache,
+/// macOS: ~/Library/Caches/circuitchat.
 pub fn tor_cache_dir() -> Result<PathBuf, Box<dyn Error>> {
-    Ok(data_dir()?.join("cache"))
+    Ok(project_dirs()?.cache_dir().to_path_buf())
+}
+
+/// 2.1 kept a single identity directly in the data folder. Move it into the
+/// "default" profile, which is what --persist now uses. Returns the new
+/// location if anything was moved.
+pub fn migrate_2_1_layout() -> Result<Option<PathBuf>, Box<dyn Error>> {
+    migrate_2_1_layout_in(&data_dir()?, profile_dir(DEFAULT_PROFILE)?)
+}
+
+fn migrate_2_1_layout_in(
+    data: &std::path::Path,
+    target: PathBuf,
+) -> Result<Option<PathBuf>, Box<dyn Error>> {
+    let old_db = data.join("circuitchat.db");
+    let old_state = data.join("state");
+    if !old_db.exists() && !old_state.exists() {
+        return Ok(None);
+    }
+    if target.exists() {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&target)?;
+    if old_db.exists() {
+        std::fs::rename(&old_db, target.join("circuitchat.db"))?;
+    }
+    if old_state.exists() {
+        std::fs::rename(&old_state, target.join("state"))?;
+    }
+    // 2.1's per-identity copy of the public directory cache; now shared.
+    let _ = std::fs::remove_dir_all(data.join("cache"));
+    Ok(Some(target))
 }
 
 /// Received files and chat exports. This is a dedicated folder inside the
@@ -88,12 +172,69 @@ mod tests {
             assert_ne!(files, downloads);
             assert_eq!(files.parent().unwrap(), downloads);
         }
-        let data = data_dir().unwrap();
-        assert!(
-            data.components().any(|c| c.as_os_str() == "circuitchat"),
-            "{}",
-            data.display()
-        );
-        println!("data: {}\nfiles: {}", data.display(), files.display());
+        for dir in [data_dir().unwrap(), tor_cache_dir().unwrap()] {
+            assert!(
+                dir.components().any(|c| c.as_os_str() == "circuitchat"),
+                "{}",
+                dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn profile_names_cannot_escape_the_profiles_folder() {
+        for bad in ["", "..", "../x", "a/b", "a\\b", "C:", "a b", ".hidden", &"x".repeat(33)] {
+            assert!(!is_valid_profile_name(bad), "{:?}", bad);
+            assert!(profile_dir(bad).is_err());
+        }
+        for good in ["default", "alice", "work-2", "a_b", "X"] {
+            assert!(is_valid_profile_name(good));
+            assert_eq!(profile_dir(good).unwrap().parent().unwrap(), profiles_dir().unwrap());
+        }
+    }
+
+    #[test]
+    fn list_profiles_lists_valid_folders_sorted() {
+        let dir = tempfile::tempdir().unwrap();
+        for name in ["work", "alice", "bad name"] {
+            std::fs::create_dir(dir.path().join(name)).unwrap();
+        }
+        std::fs::write(dir.path().join("stray-file"), b"").unwrap();
+        assert_eq!(list_profiles_in(dir.path()).unwrap(), vec!["alice", "work"]);
+        assert!(list_profiles_in(&dir.path().join("missing")).unwrap().is_empty());
+    }
+
+    #[test]
+    fn migrates_2_1_data_into_the_default_profile_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::write(data.join("circuitchat.db"), b"db").unwrap();
+        std::fs::create_dir_all(data.join("state/keystore")).unwrap();
+        std::fs::create_dir_all(data.join("cache")).unwrap();
+        let target = data.join("profiles").join(DEFAULT_PROFILE);
+
+        let moved = migrate_2_1_layout_in(data, target.clone()).unwrap();
+        assert_eq!(moved.as_deref(), Some(target.as_path()));
+        assert_eq!(std::fs::read(target.join("circuitchat.db")).unwrap(), b"db");
+        assert!(target.join("state/keystore").is_dir());
+        assert!(!data.join("circuitchat.db").exists());
+        assert!(!data.join("state").exists());
+        assert!(!data.join("cache").exists());
+
+        assert_eq!(migrate_2_1_layout_in(data, target).unwrap(), None);
+    }
+
+    #[test]
+    fn migration_never_overwrites_an_existing_default_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let data = dir.path();
+        std::fs::write(data.join("circuitchat.db"), b"old").unwrap();
+        let target = data.join("profiles").join(DEFAULT_PROFILE);
+        std::fs::create_dir_all(&target).unwrap();
+        std::fs::write(target.join("circuitchat.db"), b"new").unwrap();
+
+        assert_eq!(migrate_2_1_layout_in(data, target.clone()).unwrap(), None);
+        assert_eq!(std::fs::read(target.join("circuitchat.db")).unwrap(), b"new");
+        assert_eq!(std::fs::read(data.join("circuitchat.db")).unwrap(), b"old");
     }
 }

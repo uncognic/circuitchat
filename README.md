@@ -25,22 +25,31 @@ circuitchat initiate <onion_addr>   # connect to a peer's address
 ```
 both sides are asked for a session password and must enter the same one, or both run with `--no-auth`.
 
+these are temporary sessions: a new address every time, and nothing is saved. for someone you talk to regularly, use a profile: it keeps its own address, encrypted history, settings and bridges.
+```
+circuitchat listen --profile alice  # same address every time, for alice
+circuitchat --profiles              # list your profiles
+```
+
 ```
 usage: circuitchat (listen | initiate <onion_addr>) [options]
-       circuitchat --reset | --version | --help
+       circuitchat --profiles | --reset [--profile <name>] | --version | --help
 
 options:
-  --persist          keep your onion address, encrypted history, settings and
-                     bridges between runs
+  --profile <name>   use a saved profile: its own onion address, encrypted
+                     history, settings and bridges (created on first use)
+  --persist          same as --profile default
   --no-auth          don't use a session password
   --bridge <line>    connect to tor through a bridge (repeat for more bridges);
-                     with --persist, replaces the saved bridges
-  --no-bridges       don't use saved bridges, and forget them
+                     with a profile, replaces its saved bridges
+  --no-bridges       don't use a profile's saved bridges, and forget them
   --timeout <mins>   end the session with a secure wipe after <mins> minutes
 ```
 
 ## Files
-- by default nothing is kept: tor state lives in a temporary directory that is removed on exit
-- `--persist` keeps your onion address, encrypted history, settings (alt+s) and bridges in `~/.local/share/circuitchat` (windows: `%LOCALAPPDATA%\circuitchat\data`, macos: `~/Library/Application Support/circuitchat`)
+- temporary sessions keep nothing: tor state lives in a temporary directory that is removed on exit
+- profiles live in `~/.local/share/circuitchat/profiles` (windows: `%LOCALAPPDATA%\circuitchat\data\profiles`, macos: `~/Library/Application Support/circuitchat/profiles`), each in its own folder
+- tor's directory cache (the public list of relays, so profiles start fast) is in `~/.cache/circuitchat` (windows: `%LOCALAPPDATA%\circuitchat\cache`, macos: `~/Library/Caches/circuitchat`)
 - received files and chat exports go to a `circuitchat` folder inside your downloads folder
-- `/panic` or ctrl+w wipes all of the above and exits; `--reset` deletes saved history, settings and tor state
+- `/panic` or ctrl+w wipes all of the above, every profile included, and exits
+- `--reset --profile <name>` deletes one profile; `--reset` deletes all profiles and tor's cache

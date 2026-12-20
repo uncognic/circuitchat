@@ -61,15 +61,15 @@ struct StatusContext {
 static EPHEMERAL_TOR_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn build_tor_config(
-    persist: bool,
+    profile: Option<&str>,
     bridges: &[String],
 ) -> Result<(TorClientConfig, Option<tempfile::TempDir>), Box<dyn Error>> {
     let mut builder = TorClientConfig::builder();
     let mut tmp_dir = None;
 
-    let (state_dir, cache_dir) = if persist {
-        println!("persistence: enabled ({})", paths::data_dir()?.display());
-        (paths::tor_state_dir()?, paths::tor_cache_dir()?)
+    let (state_dir, cache_dir) = if let Some(name) = profile {
+        println!("profile: {} ({})", name, paths::profile_dir(name)?.display());
+        (paths::profile_tor_state_dir(name)?, paths::tor_cache_dir()?)
     } else {
         // Arti falls back to its own default directories if none are set, so
         // point it at a temporary directory that is removed on exit.
@@ -100,6 +100,7 @@ fn perform_panic_and_exit(storage: Option<Storage>) -> Result<(), Box<dyn Error>
 
     let mut dirs: Vec<PathBuf> = Vec::new();
     dirs.extend(paths::data_dir().ok());
+    dirs.extend(paths::tor_cache_dir().ok());
     dirs.extend(paths::files_dir().ok());
     dirs.extend(EPHEMERAL_TOR_DIR.get().cloned());
     for dir in dirs.iter().filter(|d| d.exists()) {
@@ -1160,13 +1161,24 @@ async fn run_responder(
     Ok(())
 }
 
-/// --reset: deletes saved history and Tor state, including files left next
-/// to the executable by circuitchat before 2.1. Received files are kept.
-fn reset() -> Result<(), Box<dyn Error>> {
-    let data = paths::data_dir()?;
-    if data.exists() {
-        std::fs::remove_dir_all(&data)?;
-        println!("deleted {}", data.display());
+/// --reset --profile <name>: deletes that profile. --reset alone: deletes
+/// every profile, Tor's cache, and files left next to the executable by
+/// circuitchat before 2.1. Received files are kept either way.
+fn reset(profile: Option<&str>) -> Result<(), Box<dyn Error>> {
+    if let Some(name) = profile {
+        let dir = paths::profile_dir(name)?;
+        if !dir.exists() {
+            return Err(format!("no profile named '{}'", name).into());
+        }
+        std::fs::remove_dir_all(&dir)?;
+        println!("deleted profile {} ({})", name, dir.display());
+        return Ok(());
+    }
+    for dir in [paths::data_dir()?, paths::tor_cache_dir()?] {
+        if dir.exists() {
+            std::fs::remove_dir_all(&dir)?;
+            println!("deleted {}", dir.display());
+        }
     }
     for item in paths::legacy_items(false) {
         if item.is_dir() {
@@ -1183,12 +1195,13 @@ fn warn_about_legacy_files() {
     let Some(dir) = paths::legacy_dir() else {
         return;
     };
-    let data = paths::data_dir()
+    let data = paths::profile_dir(paths::DEFAULT_PROFILE)
         .map(|d| d.display().to_string())
-        .unwrap_or_else(|_| "the new data folder".to_string());
+        .unwrap_or_else(|_| "the default profile's folder".to_string());
     eprintln!("note: found files from circuitchat 2.0 or older in {}", dir.display());
     eprintln!("  circuitchat.toml is no longer used, and may contain a password in plain text.");
-    eprintln!("  to keep a saved onion address and history, move circuitchat.db, state and cache into {}", data);
+    eprintln!("  to keep a saved onion address and history, move circuitchat.db and state into {}", data);
+    eprintln!("  (that is the profile --persist uses).");
     eprintln!("  or run `circuitchat --reset` to delete the old files.");
 }
 
@@ -1216,8 +1229,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
             println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
             return Ok(());
         }
-        Ok(cli::Command::Reset) => {
-            if let Err(e) = reset() {
+        Ok(cli::Command::ListProfiles) => {
+            let names = paths::list_profiles()?;
+            if names.is_empty() {
+                println!("no profiles yet: create one with --profile <name>");
+            }
+            for name in names {
+                println!("{}", name);
+            }
+            return Ok(());
+        }
+        Ok(cli::Command::Reset { profile }) => {
+            if let Err(e) = reset(profile.as_deref()) {
                 eprintln!("reset failed: {}", e);
                 process::exit(1);
             }
@@ -1232,11 +1255,20 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
     warn_about_legacy_files();
+    match paths::migrate_2_1_layout() {
+        Ok(Some(dir)) => println!("moved your saved identity and history to the default profile: {}", dir.display()),
+        Ok(None) => {}
+        Err(e) => eprintln!("warning: could not move 2.1 data into the default profile: {}", e),
+    }
 
-    let storage = if opts.persist {
-        let first_run = !paths::db_path()?.exists();
-        let mut passphrase = prompt_secret("history passphrase", first_run)?;
-        let opened = Storage::open(&passphrase);
+    let storage = if let Some(ref name) = opts.profile {
+        let db = paths::profile_db_path(name)?;
+        let first_run = !db.exists();
+        if first_run {
+            println!("creating profile '{}'", name);
+        }
+        let mut passphrase = prompt_secret(&format!("passphrase for profile '{}'", name), first_run)?;
+        let opened = Storage::open(db, &passphrase);
         passphrase.zeroize();
         Some(opened?)
     } else {
@@ -1251,7 +1283,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
 
-    // With --persist, bridges given on the command line replace the saved
+    // With a profile, bridges given on the command line replace the saved
     // ones, --no-bridges forgets them, and otherwise the saved ones are used.
     let bridges = match storage {
         Some(ref s) => {
@@ -1269,7 +1301,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None => opts.bridges.clone(),
     };
 
-    let (tor_config, _ephemeral_dir) = build_tor_config(opts.persist, &bridges)?;
+    let (tor_config, _ephemeral_dir) = build_tor_config(opts.profile.as_deref(), &bridges)?;
 
     println!("bootstrapping tor...");
     if bridges.is_empty() {
