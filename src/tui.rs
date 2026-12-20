@@ -69,6 +69,29 @@ pub struct Settings {
     pub mention_sound: bool,
 }
 
+const SETTINGS_ITEMS: [(&str, &str); 4] = [
+    ("typing indicators", "send and show typing status"),
+    ("read receipts", "send and show delivery receipts"),
+    ("message sound", "bell on every message"),
+    ("mention sound", "bell when your peer sends @peer"),
+];
+
+impl Settings {
+    fn get(&self, i: usize) -> bool {
+        [self.typing_indicators, self.read_receipts, self.message_sound, self.mention_sound][i]
+    }
+
+    fn toggle(&mut self, i: usize) {
+        let field = match i {
+            0 => &mut self.typing_indicators,
+            1 => &mut self.read_receipts,
+            2 => &mut self.message_sound,
+            _ => &mut self.mention_sound,
+        };
+        *field = !*field;
+    }
+}
+
 pub struct App {
     pub messages: Vec<ChatMessage>,
     pub input: String,
@@ -78,6 +101,8 @@ pub struct App {
     scroll_offset: usize,
     visible_height: usize,
     pub show_menu: bool,
+    pub show_settings: bool,
+    settings_cursor: usize,
     pub send_progress: Option<TransferProgress>,
     pub recv_progress: Option<TransferProgress>,
     pub pending_incoming_offer: Option<(String, u64, Option<Vec<u8>>)>,
@@ -98,6 +123,8 @@ impl App {
             status: status.to_string(),
             should_quit: false,
             show_menu: false,
+            show_settings: false,
+            settings_cursor: 0,
             scroll_offset: 0,
             visible_height: 0,
             send_progress: None,
@@ -199,8 +226,31 @@ impl App {
         if let KeyCode::Char('m') = key.code {
             if key.modifiers.contains(KeyModifiers::ALT) {
                 self.show_menu = !self.show_menu;
+                self.show_settings = false;
                 return None;
             }
+        }
+        if let KeyCode::Char('s') = key.code {
+            if key.modifiers.contains(KeyModifiers::ALT) {
+                self.show_settings = !self.show_settings;
+                self.show_menu = false;
+                return None;
+            }
+        }
+
+        if self.show_settings && self.recv_progress.is_none() {
+            match key.code {
+                KeyCode::Esc => self.show_settings = false,
+                KeyCode::Up | KeyCode::Char('k') => {
+                    self.settings_cursor = self.settings_cursor.saturating_sub(1);
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    self.settings_cursor = (self.settings_cursor + 1).min(SETTINGS_ITEMS.len() - 1);
+                }
+                KeyCode::Char(' ') | KeyCode::Enter => self.settings.toggle(self.settings_cursor),
+                _ => {}
+            }
+            return None;
         }
 
         if self.show_menu && self.recv_progress.is_none() {
@@ -211,6 +261,11 @@ impl App {
                 }
                 KeyCode::Char('q') | KeyCode::Char('Q') | KeyCode::Enter => {
                     self.should_quit = true;
+                    return None;
+                }
+                KeyCode::Char('s') | KeyCode::Char('S') => {
+                    self.show_menu = false;
+                    self.show_settings = true;
                     return None;
                 }
                 KeyCode::Char('h') | KeyCode::Char('H') => {
@@ -341,6 +396,8 @@ impl App {
             self.draw_transfer_modal(frame, true);
         } else if self.recv_progress.is_some() {
             self.draw_transfer_modal(frame, false);
+        } else if self.show_settings {
+            self.draw_settings(frame);
         } else if self.show_menu {
             self.draw_menu(frame);
         }
@@ -438,10 +495,48 @@ impl App {
         }
     }
 
+    fn draw_settings(&self, frame: &mut Frame) {
+        let area = frame.area();
+        let mw = 60u16.min(area.width.saturating_sub(4));
+        let mh = (SETTINGS_ITEMS.len() as u16 + 5).min(area.height.saturating_sub(4));
+        let rect = Rect::new(
+            area.x + area.width.saturating_sub(mw) / 2,
+            area.y + area.height.saturating_sub(mh) / 2,
+            mw,
+            mh,
+        );
+        frame.render_widget(ratatui::widgets::Clear, rect);
+
+        let mut lines: Vec<Line> = vec![Line::from("")];
+        for (i, (name, desc)) in SETTINGS_ITEMS.iter().enumerate() {
+            let mark = if self.settings.get(i) { "[x]" } else { "[ ]" };
+            let style = if i == self.settings_cursor {
+                Style::default().add_modifier(Modifier::REVERSED)
+            } else {
+                Style::default()
+            };
+            lines.push(Line::from(vec![
+                Span::styled(format!(" {} {:<18}", mark, name), style),
+                Span::styled(format!(" {}", desc), Style::default().fg(Color::DarkGray)),
+            ]));
+        }
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            " up/down: move - space: toggle - esc: close",
+            Style::default().fg(Color::DarkGray),
+        )));
+
+        let block = Block::default()
+            .borders(Borders::ALL)
+            .title(" settings ")
+            .border_style(Style::default().fg(Color::White));
+        frame.render_widget(Paragraph::new(lines).block(block), rect);
+    }
+
     fn draw_menu(&self, frame: &mut Frame) {
         let area = frame.area();
         let mw = 48u16.min(area.width.saturating_sub(4));
-        let mh = 14u16.min(area.height.saturating_sub(4));
+        let mh = 16u16.min(area.height.saturating_sub(4));
         let mx = area.x + (area.width.saturating_sub(mw)) / 2;
         let my = area.y + (area.height.saturating_sub(mh)) / 2;
         let rect = Rect::new(mx, my, mw, mh);
@@ -465,6 +560,7 @@ impl App {
             )),
             Line::from(""),
             Line::from("  alt+m : toggle menu"),
+            Line::from("  alt+s : settings"),
             Line::from("  ctrl+c / ctrl+d : quit"),
             Line::from("  ctrl+w : panic (wipe & exit)"),
             Line::from(""),
@@ -473,6 +569,7 @@ impl App {
                 Style::default().add_modifier(Modifier::BOLD),
             )),
             Line::from(""),
+            Line::from("  settings (s) : typing, receipts, sounds"),
             Line::from("  /help (h) : show available commands"),
             Line::from("  @peer (m) : sound the bell in peer's terminal"),
             Line::from(""),
@@ -651,4 +748,82 @@ pub fn format_timestamp(unix_secs: i64) -> String {
 
 pub fn now_timestamp() -> String {
     Local::now().format(TIME_FORMAT).to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn press(app: &mut App, code: KeyCode, modifiers: KeyModifiers) -> Option<String> {
+        app.handle_key(KeyEvent::new(code, modifiers))
+    }
+
+    #[test]
+    fn settings_dialog_toggles_without_touching_the_input() {
+        let mut app = App::new("connected", Settings::default());
+        app.input = "draft".into();
+
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
+        assert!(app.show_settings);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(press(&mut app, KeyCode::Esc, KeyModifiers::NONE), None);
+
+        assert!(!app.show_settings);
+        assert_eq!(
+            app.settings,
+            Settings {
+                typing_indicators: true,
+                read_receipts: false,
+                message_sound: true,
+                mention_sound: false,
+            }
+        );
+        assert_eq!(app.input, "draft");
+    }
+
+    #[test]
+    fn settings_cursor_stays_in_range() {
+        let mut app = App::new("connected", Settings::default());
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Up, KeyModifiers::NONE);
+        for _ in 0..10 {
+            press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        }
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+        assert!(app.settings.mention_sound);
+    }
+
+    #[test]
+    fn settings_dialog_renders_current_state() {
+        let mut app = App::new("connected", Settings::default());
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Down, KeyModifiers::NONE);
+        press(&mut app, KeyCode::Char(' '), KeyModifiers::NONE);
+
+        let backend = ratatui::backend::TestBackend::new(80, 24);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let screen: String = terminal
+            .backend()
+            .buffer()
+            .content()
+            .chunks(80)
+            .map(|row| row.iter().map(|c| c.symbol()).collect::<String>() + "\n")
+            .collect();
+        println!("{}", screen);
+        assert!(screen.contains("[ ] typing indicators"));
+        assert!(screen.contains("[x] read receipts"));
+        assert!(screen.contains(" settings "));
+    }
+
+    #[test]
+    fn menu_opens_settings() {
+        let mut app = App::new("connected", Settings::default());
+        press(&mut app, KeyCode::Char('m'), KeyModifiers::ALT);
+        press(&mut app, KeyCode::Char('s'), KeyModifiers::NONE);
+        assert!(app.show_settings && !app.show_menu);
+    }
 }

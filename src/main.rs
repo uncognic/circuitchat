@@ -538,7 +538,20 @@ where
                             is_away = false;
                             let _ = np.send(&files::encode_back()).await;
                         }
+                        let settings_before = app.settings;
                         let submitted = app.handle_key(key);
+                        if settings_before.typing_indicators && !app.settings.typing_indicators {
+                            // Don't leave the peer showing us as typing forever.
+                            if !last_input_empty {
+                                let _ = np.send(&files::encode_typing_stop()).await;
+                            }
+                            last_input_empty = true;
+                            app.peer_typing = false;
+                            app.status = app.status.replace(" | peer is typing...", "");
+                        }
+                        if settings_before.read_receipts && !app.settings.read_receipts {
+                            app.pending_delivery = 0;
+                        }
                         if app.settings.typing_indicators {
                                 let now_empty = app.input.is_empty();
                                 if last_input_empty && !now_empty {
