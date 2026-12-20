@@ -1,7 +1,7 @@
 # Maintainer: uncognic <uncognic@proton.me>
 # https://1707070.xyz/openpgp/openpgp.txt
 pkgname=circuitchat
-pkgver=2.4.0
+pkgver=2.5.0
 pkgrel=1
 pkgdesc="Encrypted peer-to-peer chat over Tor"
 arch=('x86_64')
