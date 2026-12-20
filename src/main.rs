@@ -23,6 +23,7 @@ mod paths;
 mod progress;
 mod prefs;
 mod storage;
+mod transports;
 mod tui;
 
 use crossterm::{
@@ -93,6 +94,27 @@ fn build_tor_config(
     for line in bridges {
         let bridge: arti_client::config::BridgeConfigBuilder = line.parse()?;
         builder.bridges().bridges().push(bridge);
+    }
+
+    // Each program providing a transport the bridges use, with the
+    // transports it is used for.
+    let mut programs: Vec<(PathBuf, Vec<String>)> = Vec::new();
+    for transport in bridges.iter().filter_map(|b| transports::transport_of(b)) {
+        let path = transports::find(transport).ok_or_else(|| transports::missing(transport))?;
+        match programs.iter_mut().find(|(p, _)| *p == path) {
+            Some((_, names)) if names.iter().any(|n| n == transport) => {}
+            Some((_, names)) => names.push(transport.to_string()),
+            None => programs.push((path, vec![transport.to_string()])),
+        }
+    }
+    for (path, names) in programs {
+        progress::say(format!("{} bridges: using {}", names.join(", "), path.display()));
+        let mut transport = arti_client::config::pt::TransportConfigBuilder::default();
+        transport
+            .protocols(names.iter().map(|n| n.parse()).collect::<Result<_, _>>()?)
+            .path(CfgPath::new_literal(path))
+            .run_on_startup(false);
+        builder.bridges().transports().push(transport);
     }
 
     Ok((builder.build()?, tmp_dir))

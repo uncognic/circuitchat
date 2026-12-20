@@ -583,7 +583,7 @@ impl<P: Profiles> Launcher<P> {
             Screen::AddBridge { setup, input } => {
                 lines.push(note("paste a bridge line, for example:"));
                 lines.push(note("  192.0.2.1:443 4352E58420E68F5F40BF7C74FADDCCD9D1349413"));
-                lines.push(note("obfs4 and other transports are not supported yet."));
+                lines.push(note("obfs4, webtunnel and snowflake bridges need lyrebird."));
                 lines.push(Line::from(""));
                 lines.push(field("> ", input, false));
                 (format!("{} - add bridge", session_title(setup)), "enter: add - esc: back")

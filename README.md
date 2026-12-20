@@ -11,7 +11,7 @@ p2p encrypted messaging over tor in rust. creates ephemeral onion services for c
 - mutual auth - optional shared password, checked with SPAKE2 inside the encrypted session: each connection allows at most one guess, nothing can be cracked offline, and the exchange is bound to that session
 - file transfer - send and receive files
 - encrypted history - optionally persist messages in a local SQLite database encrypted per-message with XChaCha20-Poly1305
-- bridge support - configure tor bridges for use in censored networks (plain bridges for now; obfs4 and other pluggable transports are not supported yet), with `--bridge` or on the start screen
+- bridge support - configure tor bridges for use in censored networks, with `--bridge` or on the start screen. obfs4, webtunnel and snowflake bridges need [lyrebird](https://gitlab.torproject.org/tpo/anti-censorship/pluggable-transports/lyrebird): circuitchat uses the one next to it, on your PATH, or in Tor Browser (installed on the desktop on windows, in `~/tor-browser` on linux, or in `/Applications` on macos)
 - secure wipe - end the session, zero sensitive data in memory and delete all local state with a single command or shortcut
 - session fingerprint - verify that the connection has not been intercepted by comparing a shared fingerprint
 - session timeout - automatically end the session with a secure wipe after a certain period of time

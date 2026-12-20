@@ -69,20 +69,29 @@ pub fn normalize_onion(addr: &str) -> Result<String, String> {
     }
 }
 
-/// Checks a bridge line the way Tor will read it, so a typo is caught
-/// before Tor starts instead of after.
+/// Checks a bridge line the way Tor will read it, and that the program a
+/// transport bridge needs is installed, so problems show up before Tor
+/// starts instead of after.
 pub fn check_bridge(line: &str) -> Result<String, String> {
+    check_bridge_with(line, crate::transports::find)
+}
+
+fn check_bridge_with(
+    line: &str,
+    find: impl Fn(&str) -> Option<std::path::PathBuf>,
+) -> Result<String, String> {
+    // Lines copied from a torrc start with "Bridge".
     let line = line.trim();
+    let line = line.strip_prefix("Bridge ").unwrap_or(line).trim();
     line.parse::<arti_client::config::BridgeConfigBuilder>()
         .map_err(|e| format!("not a valid bridge line: {}", e))?;
-    // A line that starts with a transport name (obfs4, snowflake, ...)
-    // needs that transport's program, which circuitchat does not set up.
-    let first = line.split_whitespace().next().unwrap_or_default();
-    if first.parse::<std::net::SocketAddr>().is_err() {
-        return Err(format!(
-            "{} bridges are not supported yet: use a plain bridge (address:port fingerprint)",
-            first
-        ));
+    if let Some(transport) = crate::transports::transport_of(line) {
+        if !crate::transports::is_known(transport) {
+            return Err(format!("{} bridges are not supported", transport));
+        }
+        if find(transport).is_none() {
+            return Err(crate::transports::missing(transport));
+        }
     }
     Ok(line.to_string())
 }
@@ -231,8 +240,15 @@ mod tests {
         assert_eq!(check_bridge(&format!("  {} ", BRIDGE_1)), Ok(BRIDGE_1.into()));
         assert!(check_bridge("1.2.3.4:443 AAAA").is_err());
         assert!(check_bridge("[2001:db8::1]:443 4352E58420E68F5F40BF7C74FADDCCD9D1349413").is_ok());
+        assert_eq!(check_bridge(&format!("Bridge {}", BRIDGE_1)), Ok(BRIDGE_1.into()));
+
         let obfs4 = "obfs4 192.0.2.3:80 0123456789ABCDEF0123456789ABCDEF01234567 cert=AAAA iat-mode=0";
-        assert!(check_bridge(obfs4).unwrap_err().starts_with("obfs4 bridges are not supported"));
+        let installed = |_: &str| Some(std::path::PathBuf::from("lyrebird"));
+        let missing = |_: &str| None;
+        assert_eq!(check_bridge_with(obfs4, installed), Ok(obfs4.into()));
+        assert!(check_bridge_with(obfs4, missing).unwrap_err().contains("need lyrebird"));
+        let conjure = "conjure 192.0.2.4:80 0123456789ABCDEF0123456789ABCDEF01234567";
+        assert!(check_bridge_with(conjure, installed).unwrap_err().contains("not supported"));
         assert!(check_bridge("").is_err());
         assert!(parse_str("listen --bridge nonsense").is_err());
     }
