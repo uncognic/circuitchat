@@ -55,6 +55,8 @@ pub struct Start<S> {
     pub bridges: Vec<String>,
     /// 0 for no time limit.
     pub timeout_mins: u64,
+    /// Temporary sessions: keep Tor's relay list for a faster start.
+    pub keep_tor_cache: bool,
 }
 
 pub enum Step<S> {
@@ -68,11 +70,12 @@ struct Setup<S> {
     profile: Option<Opened<S>>,
     bridges: Vec<String>,
     timeout_mins: u64,
+    keep_tor_cache: bool,
 }
 
 impl<S> Setup<S> {
     fn new(profile: Option<Opened<S>>, bridges: Vec<String>) -> Self {
-        Setup { profile, bridges, timeout_mins: 0 }
+        Setup { profile, bridges, timeout_mins: 0, keep_tor_cache: false }
     }
 }
 
@@ -97,6 +100,7 @@ enum Action {
     Listen,
     Bridges,
     Timeout,
+    TorCache,
 }
 
 fn connect_actions<S>(setup: &Setup<S>) -> Vec<(String, Action)> {
@@ -118,6 +122,15 @@ fn connect_actions<S>(setup: &Setup<S>) -> Vec<(String, Action)> {
         m => format!("{} minutes", m),
     };
     actions.push((format!("end session after: {}", timeout), Action::Timeout));
+    // Profiles always keep it; only temporary sessions have the choice.
+    if setup.profile.is_none() {
+        let cache = if setup.keep_tor_cache {
+            "keep (faster start)"
+        } else {
+            "download each time"
+        };
+        actions.push((format!("tor relay list: {}", cache), Action::TorCache));
+    }
     actions
 }
 
@@ -369,6 +382,13 @@ impl<P: Profiles> Launcher<P> {
                         setup.timeout_mins = next_timeout(setup.timeout_mins, false);
                         (Screen::Connect { setup, cursor }, Continue)
                     }
+                    (
+                        KeyCode::Enter | KeyCode::Char(' ') | KeyCode::Left | KeyCode::Right,
+                        Action::TorCache,
+                    ) => {
+                        setup.keep_tor_cache = !setup.keep_tor_cache;
+                        (Screen::Connect { setup, cursor }, Continue)
+                    }
                     _ => {
                         move_cursor(&mut cursor, actions.len(), &key);
                         (Screen::Connect { setup, cursor }, Continue)
@@ -458,6 +478,7 @@ impl<P: Profiles> Launcher<P> {
                         password,
                         bridges: setup.bridges,
                         timeout_mins: setup.timeout_mins,
+                        keep_tor_cache: setup.keep_tor_cache,
                     };
                     (Screen::Home, Step::Start(start))
                 }
@@ -554,11 +575,15 @@ impl<P: Profiles> Launcher<P> {
                     }
                     lines.push(item(text.clone(), i == *cursor));
                 }
-                let hint = if actions[*cursor].1 == Action::Timeout {
-                    "enter or left/right: change - esc: back"
-                } else {
-                    "enter: choose - esc: back"
+                let hint = match actions[*cursor].1 {
+                    Action::Timeout | Action::TorCache => "enter or left/right: change - esc: back",
+                    _ => "enter: choose - esc: back",
                 };
+                if actions[*cursor].1 == Action::TorCache {
+                    lines.push(Line::from(""));
+                    lines.push(note("keeping it shortens the start, but leaves it on disk,"));
+                    lines.push(note("showing that tor was used and roughly when."));
+                }
                 (session_title(setup), hint)
             }
             Screen::Bridges { setup, cursor } => {
@@ -781,6 +806,27 @@ mod tests {
         assert!(s.password.is_none());
         assert!(s.bridges.is_empty());
         assert_eq!(s.timeout_mins, 0);
+        assert!(!s.keep_tor_cache);
+    }
+
+    #[test]
+    fn temporary_sessions_can_keep_the_relay_list() {
+        let mut l = launcher(&[]);
+        temporary_session(&mut l);
+        select(&mut l, "tor relay list");
+        assert!(render(&l).contains("tor relay list: download each time"));
+        press(&mut l, KeyCode::Enter);
+        assert!(render(&l).contains("tor relay list: keep (faster start)"));
+        select(&mut l, "listen");
+        press(&mut l, KeyCode::Enter);
+        assert!(start(press(&mut l, KeyCode::Enter)).keep_tor_cache);
+
+        // profiles always keep it, so they have no such item
+        let mut l = launcher(&["alice"]);
+        press(&mut l, KeyCode::Enter);
+        type_text(&mut l, "secret");
+        press(&mut l, KeyCode::Enter);
+        assert!(!render(&l).contains("tor relay list"));
     }
 
     #[test]

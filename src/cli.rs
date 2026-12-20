@@ -16,6 +16,8 @@ options:
                      with a profile, replaces its saved bridges
   --no-bridges       don't use a profile's saved bridges, and forget them
   --timeout <mins>   end the session with a secure wipe after <mins> minutes
+  --keep-tor-cache   temporary sessions: keep tor's public list of relays
+                     between runs, for a faster start (profiles always do)
 
 without a profile the session is temporary: nothing is saved.
 --profiles lists your profiles. --reset deletes all profiles and tor's
@@ -36,6 +38,7 @@ pub struct Options {
     pub bridges: Vec<String>,
     pub no_bridges: bool,
     pub timeout_mins: u64,
+    pub keep_tor_cache: bool,
 }
 
 #[derive(Debug, PartialEq)]
@@ -108,6 +111,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut bridges = Vec::new();
     let mut no_bridges = false;
     let mut timeout_mins = 0;
+    let mut keep_tor_cache = false;
     let mut reset = false;
     let mut list = false;
 
@@ -131,6 +135,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             }
             "--no-auth" => auth = false,
             "--no-bridges" => no_bridges = true,
+            "--keep-tor-cache" => keep_tor_cache = true,
             "--bridge" => {
                 let line = iter.next().ok_or("--bridge needs a bridge line")?;
                 bridges.push(check_bridge(line)?);
@@ -179,6 +184,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
         bridges,
         no_bridges,
         timeout_mins,
+        keep_tor_cache,
     }))
 }
 
@@ -212,6 +218,8 @@ mod tests {
         assert!(o.bridges.is_empty());
         assert!(!o.no_bridges);
         assert_eq!(o.timeout_mins, 0);
+        assert!(!o.keep_tor_cache);
+        assert!(run("listen --keep-tor-cache").keep_tor_cache);
     }
 
     #[test]

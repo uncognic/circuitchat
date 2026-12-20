@@ -71,20 +71,37 @@ static EPHEMERAL_TOR_DIR: OnceLock<PathBuf> = OnceLock::new();
 fn build_tor_config(
     profile: Option<&str>,
     bridges: &[String],
+    keep_tor_cache: bool,
 ) -> Result<(TorClientConfig, Option<tempfile::TempDir>), Box<dyn Error>> {
     let mut builder = TorClientConfig::builder();
     let mut tmp_dir = None;
 
+    // Tor's cache records the bridges it uses, so with bridges a session
+    // keeps its cache to itself instead of using the shared one.
     let (state_dir, cache_dir) = if let Some(name) = profile {
         progress::say(format!("profile: {} ({})", name, paths::profile_dir(name)?.display()));
-        (paths::profile_tor_state_dir(name)?, paths::tor_cache_dir()?)
+        let cache = if bridges.is_empty() {
+            paths::shared_tor_cache()?
+        } else {
+            paths::profile_tor_cache_dir(name)?
+        };
+        (paths::profile_tor_state_dir(name)?, cache)
     } else {
         // Arti falls back to its own default directories if none are set, so
         // point it at a temporary directory that is removed on exit.
-        progress::say(format!("persistence: disabled (temporary onion address, no message history)"));
+        progress::say("temporary session: new onion address, no history".to_string());
         let tmp = tempfile::tempdir()?;
         let _ = EPHEMERAL_TOR_DIR.set(tmp.path().to_path_buf());
-        let dirs = (tmp.path().join("state"), tmp.path().join("cache"));
+        let cache = if keep_tor_cache && bridges.is_empty() {
+            progress::say("using the kept list of tor relays".to_string());
+            paths::shared_tor_cache()?
+        } else {
+            if keep_tor_cache {
+                progress::say("bridges in use: tor's relay list is not kept, since it would record them".to_string());
+            }
+            tmp.path().join("cache")
+        };
+        let dirs = (tmp.path().join("state"), cache);
         tmp_dir = Some(tmp);
         dirs
     };
@@ -1276,6 +1293,7 @@ struct Session {
     bridges: Vec<String>,
     no_bridges: bool,
     timeout_mins: u64,
+    keep_tor_cache: bool,
 }
 
 fn session_from_flags(opts: cli::Options) -> Result<Session, Box<dyn Error>> {
@@ -1309,6 +1327,7 @@ fn session_from_flags(opts: cli::Options) -> Result<Session, Box<dyn Error>> {
         bridges: opts.bridges,
         no_bridges: opts.no_bridges,
         timeout_mins: opts.timeout_mins,
+        keep_tor_cache: opts.keep_tor_cache,
     })
 }
 
@@ -1327,6 +1346,7 @@ fn session_from_start_screen(start: launcher::Start<Storage>) -> Session {
         no_bridges: start.bridges.is_empty(),
         bridges: start.bridges,
         timeout_mins: start.timeout_mins,
+        keep_tor_cache: start.keep_tor_cache,
     }
 }
 
@@ -1434,7 +1454,8 @@ async fn run_session(session: Session) -> Result<(), Box<dyn Error>> {
         None => session.bridges.clone(),
     };
 
-    let (tor_config, _ephemeral_dir) = build_tor_config(session.profile.as_deref(), &bridges)?;
+    let (tor_config, _ephemeral_dir) =
+        build_tor_config(session.profile.as_deref(), &bridges, session.keep_tor_cache)?;
 
     progress::say(format!("bootstrapping tor..."));
     if bridges.is_empty() {

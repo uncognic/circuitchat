@@ -48,12 +48,14 @@ options:
                      with a profile, replaces its saved bridges
   --no-bridges       don't use a profile's saved bridges, and forget them
   --timeout <mins>   end the session with a secure wipe after <mins> minutes
+  --keep-tor-cache   temporary sessions: keep tor's public list of relays
+                     between runs, for a faster start (profiles always do)
 ```
 
 ## Files
 - temporary sessions keep nothing: tor state lives in a temporary directory that is removed on exit
 - profiles live in `~/.local/share/circuitchat/profiles` (windows: `%LOCALAPPDATA%\circuitchat\data\profiles`, macos: `~/Library/Application Support/circuitchat/profiles`), each in its own folder
-- tor's directory cache (the public list of relays, so profiles start fast) is in `~/.cache/circuitchat` (windows: `%LOCALAPPDATA%\circuitchat\cache`, macos: `~/Library/Caches/circuitchat`)
+- tor's directory cache (the public list of relays, so profiles start fast; temporary sessions use it too with `--keep-tor-cache` or the start screen's option) is in `~/.cache/circuitchat` (windows: `%LOCALAPPDATA%\circuitchat\cache`, macos: `~/Library/Caches/circuitchat`). tor's cache also records the bridges it uses, so a session with bridges keeps its own: inside its profile, or temporary
 - received files and chat exports go to a `circuitchat` folder inside your downloads folder
 - `/panic` or ctrl+w wipes all of the above, every profile included, and exits
 - `--reset --profile <name>` deletes one profile; `--reset` deletes all profiles and tor's cache

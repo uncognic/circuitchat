@@ -77,8 +77,37 @@ fn list_profiles_in(dir: &std::path::Path) -> Result<Vec<String>, Box<dyn Error>
     Ok(names)
 }
 
-/// Tor's directory cache: the public list of relays. Shared by all
-/// profiles, and by temporary sessions with --keep-tor-cache.
+/// A profile's own Tor cache, used instead of the shared one when it uses
+/// bridges: Tor's cache records the bridges it connects through.
+pub fn profile_tor_cache_dir(name: &str) -> Result<PathBuf, Box<dyn Error>> {
+    Ok(profile_dir(name)?.join("cache"))
+}
+
+/// The shared Tor cache, ready to use. It only ever holds the public relay
+/// list: sessions with bridges keep their own. 2.2 to 2.4 also used it with
+/// bridges, so a cache from before this marker existed is deleted once.
+pub fn shared_tor_cache() -> Result<PathBuf, Box<dyn Error>> {
+    let dir = tor_cache_dir()?;
+    prepare_shared_cache(&dir)?;
+    Ok(dir)
+}
+
+const SHARED_CACHE_MARKER: &str = "circuitchat-no-bridges";
+
+fn prepare_shared_cache(dir: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    let marker = dir.join(SHARED_CACHE_MARKER);
+    if dir.exists() && !marker.exists() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    std::fs::create_dir_all(dir)?;
+    if !marker.exists() {
+        std::fs::write(&marker, b"")?;
+    }
+    Ok(())
+}
+
+/// Tor's directory cache: the public list of relays. Shared by profiles
+/// without bridges, and by temporary sessions with --keep-tor-cache.
 /// Linux: ~/.cache/circuitchat, Windows: %LOCALAPPDATA%\circuitchat\cache,
 /// macOS: ~/Library/Caches/circuitchat.
 pub fn tor_cache_dir() -> Result<PathBuf, Box<dyn Error>> {
@@ -236,5 +265,25 @@ mod tests {
         assert_eq!(migrate_2_1_layout_in(data, target.clone()).unwrap(), None);
         assert_eq!(std::fs::read(target.join("circuitchat.db")).unwrap(), b"new");
         assert_eq!(std::fs::read(data.join("circuitchat.db")).unwrap(), b"old");
+    }
+
+    #[test]
+    fn an_old_shared_cache_is_replaced_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        std::fs::create_dir_all(&cache).unwrap();
+        std::fs::write(cache.join("dir.sqlite3"), b"may list bridges").unwrap();
+
+        prepare_shared_cache(&cache).unwrap();
+        assert!(!cache.join("dir.sqlite3").exists());
+        assert!(cache.join(SHARED_CACHE_MARKER).exists());
+
+        std::fs::write(cache.join("dir.sqlite3"), b"relays only").unwrap();
+        prepare_shared_cache(&cache).unwrap();
+        assert!(cache.join("dir.sqlite3").exists());
+
+        let fresh = dir.path().join("fresh");
+        prepare_shared_cache(&fresh).unwrap();
+        assert!(fresh.join(SHARED_CACHE_MARKER).exists());
     }
 }
