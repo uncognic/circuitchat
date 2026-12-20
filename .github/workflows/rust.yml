@@ -17,6 +17,8 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0 # full history and tags, for the changelog
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build release
@@ -46,8 +48,10 @@ jobs:
             RANGE="$PREV_TAG..HEAD"
           fi
 
-          git log $RANGE --pretty=format:"%s (%h)" \
-            | grep -v '^\*' \
+          # commits starting with * are housekeeping and left out; "|| true"
+          # keeps an all-housekeeping range from failing the step
+          git log $RANGE --no-merges --pretty=format:"%s (%h)" \
+            | { grep -v '^\*' || true; } \
             | sed 's/^/- /' >> CHANGELOG.md
 
       - name: Calculate sha256 for source tarball and binary
