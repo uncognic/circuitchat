@@ -20,6 +20,7 @@ mod fingerprint;
 mod launcher;
 mod noise_peer;
 mod paths;
+mod progress;
 mod prefs;
 mod storage;
 mod tui;
@@ -69,12 +70,12 @@ fn build_tor_config(
     let mut tmp_dir = None;
 
     let (state_dir, cache_dir) = if let Some(name) = profile {
-        println!("profile: {} ({})", name, paths::profile_dir(name)?.display());
+        progress::say(format!("profile: {} ({})", name, paths::profile_dir(name)?.display()));
         (paths::profile_tor_state_dir(name)?, paths::tor_cache_dir()?)
     } else {
         // Arti falls back to its own default directories if none are set, so
         // point it at a temporary directory that is removed on exit.
-        println!("persistence: disabled (temporary onion address, no message history)");
+        progress::say(format!("persistence: disabled (temporary onion address, no message history)"));
         let tmp = tempfile::tempdir()?;
         let _ = EPHEMERAL_TOR_DIR.set(tmp.path().to_path_buf());
         let dirs = (tmp.path().join("state"), tmp.path().join("cache"));
@@ -952,13 +953,13 @@ async fn run_initiator(
     loop {
         attempt += 1;
         if attempt == 1 {
-            println!("connecting to {}...", peer_onion);
+            progress::say(format!("connecting to {}...", peer_onion));
         } else {
-            println!(
+            progress::say(format!(
                 "[{:.1}s] retrying (attempt {})... peer may still be publishing its descriptor",
                 start.elapsed().as_secs_f64(),
                 attempt
-            );
+            ));
         }
 
         let attempt_result = match tokio::time::timeout(
@@ -969,21 +970,21 @@ async fn run_initiator(
         {
             Ok(result) => result,
             Err(_) => {
-                eprintln!(
+                progress::warn(format!(
                     "[{:.1}s] attempt {} timed out after {}s",
                     start.elapsed().as_secs_f64(),
                     attempt,
                     CONNECT_ATTEMPT_TIMEOUT.as_secs()
-                );
+                ));
                 continue;
             }
         };
 
         match attempt_result {
             Ok(stream) => {
-                println!("connected in {:.1}s", start.elapsed().as_secs_f64());
+                progress::say(format!("connected in {:.1}s", start.elapsed().as_secs_f64()));
                 let mut np = NoisePeer::connect(stream, PATTERN).await.map_err(|e| {
-                    eprintln!("initiator handshake failed: {}", e);
+                    progress::warn(format!("initiator handshake failed: {}", e));
                     e
                 })?;
                 let auth_pw = if auth_enabled {
@@ -1005,16 +1006,17 @@ async fn run_initiator(
                 password_owned.zeroize();
                 let initial_status = "connected";
 
+                progress::pause_screen().await;
                 return chat_loop(np, &mut storage, &initial_status, &mut status_ctx, session_timeout_mins)
                 .await;
             }
             Err(e) => {
-                eprintln!(
+                progress::warn(format!(
                     "[{:.1}s] attempt {} failed: {}",
                     start.elapsed().as_secs_f64(),
                     attempt,
                     e
-                );
+                ));
                 tokio::time::sleep(CONNECT_RETRY_DELAY).await;
             }
         }
@@ -1044,8 +1046,8 @@ async fn run_responder(
     };
 
     let addr_str = format!("{}", onion_addr.display_unredacted());
-    println!("your address: {}", addr_str);
-    println!("publishing descriptor to the tor network...");
+    progress::show_address(&addr_str);
+    progress::say(format!("publishing descriptor to the tor network..."));
 
     let start = std::time::Instant::now();
     let mut status_events = service.status_events();
@@ -1070,11 +1072,11 @@ async fn run_responder(
                     }
                     other => {
                         if last_state != Some(other) {
-                            println!(
+                            progress::say(format!(
                                 "[{:.1}s] service state: {:?}",
                                 start.elapsed().as_secs_f64(),
                                 other
-                            );
+                            ));
                             last_state = Some(other);
                         }
                     }
@@ -1082,19 +1084,19 @@ async fn run_responder(
             }
             Ok(None) => return Err("status stream ended unexpectedly".into()),
             Err(_) => {
-                println!(
+                progress::say(format!(
                     "[{:.1}s] still waiting for descriptor publication...",
                     start.elapsed().as_secs_f64()
-                );
+                ));
             }
         }
     }
 
-    println!(
+    progress::say(format!(
         "descriptor published in {:.1}s, service is reachable",
         start.elapsed().as_secs_f64()
-    );
-    println!("share your address with your peer. waiting for connection...");
+    ));
+    progress::say(format!("share your address with your peer. waiting for connection..."));
 
     let mut stream_requests = handle_rend_requests(rend_requests);
     let mut failed_auths: u32 = 0;
@@ -1103,7 +1105,7 @@ async fn run_responder(
         let data_stream = match stream_request.accept(Connected::new_empty()).await {
             Ok(s) => s,
             Err(e) => {
-                eprintln!("failed to accept incoming connection: {}", e);
+                progress::warn(format!("failed to accept incoming connection: {}", e));
                 continue;
             }
         };
@@ -1111,7 +1113,7 @@ async fn run_responder(
         let mut np = match NoisePeer::accept(data_stream, PATTERN).await {
             Ok(n) => n,
             Err(e) => {
-                eprintln!("responder handshake failed: {}", e);
+                progress::warn(format!("responder handshake failed: {}", e));
                 continue;
             }
         };
@@ -1128,10 +1130,10 @@ async fn run_responder(
             let delay = 2u64
                 .saturating_pow(failed_auths)
                 .min(AUTH_BACKOFF_MAX_SECS);
-            eprintln!(
+            progress::warn(format!(
                 "authentication failed: {} (waiting {}s before accepting another connection)",
                 e, delay
-            );
+            ));
             tokio::time::sleep(std::time::Duration::from_secs(delay)).await;
             continue;
         }
@@ -1150,12 +1152,13 @@ async fn run_responder(
             peer_version: None,
         };
 
-        if let Err(e) = chat_loop(np, &mut storage, &status, &mut status_ctx, session_timeout_mins)
-        .await
-        {
-            eprintln!("chat loop ended with error: {}", e);
+        progress::pause_screen().await;
+        let ended = chat_loop(np, &mut storage, &status, &mut status_ctx, session_timeout_mins).await;
+        progress::resume_screen();
+        if let Err(e) = ended {
+            progress::warn(format!("chat loop ended with error: {}", e));
         } else {
-            println!("peer disconnected, waiting for next connection...");
+            progress::say(format!("peer disconnected, waiting for next connection..."));
         }
     }
 
@@ -1350,11 +1353,33 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let session = match command {
         cli::Command::Run(opts) => session_from_flags(opts)?,
         _ => match launcher::run(DiskProfiles)? {
-            Some(start) => session_from_start_screen(start),
+            Some(start) => {
+                let session = session_from_start_screen(start);
+                progress::start_screen(match session.profile {
+                    Some(ref name) => format!("profile {}", name),
+                    None => "temporary session".to_string(),
+                }.as_str());
+                session
+            }
             None => return Ok(()),
         },
     };
 
+    let result = run_session(session).await;
+    progress::close(result.is_err()).await;
+    result
+}
+
+/// Q on the startup screen, before any chat: leave without the temporary
+/// Tor state, which process::exit would otherwise skip removing.
+pub(crate) fn quit_before_chat() -> ! {
+    if let Some(dir) = EPHEMERAL_TOR_DIR.get() {
+        let _ = std::fs::remove_dir_all(dir);
+    }
+    process::exit(0);
+}
+
+async fn run_session(session: Session) -> Result<(), Box<dyn Error>> {
     // With a profile, bridges given on the command line replace the saved
     // ones, --no-bridges forgets them, and otherwise the saved ones are used.
     // The address it connects to is remembered for the start screen.
@@ -1368,7 +1393,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                     changed = true;
                 }
             } else if !saved.bridges.is_empty() {
-                println!("using saved bridges (--no-bridges to stop)");
+                progress::say(format!("using saved bridges (--no-bridges to stop)"));
             }
             if let cli::Mode::Initiate(ref peer) = session.mode {
                 if saved.peer.as_deref() != Some(peer.as_str()) {
@@ -1386,19 +1411,19 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let (tor_config, _ephemeral_dir) = build_tor_config(session.profile.as_deref(), &bridges)?;
 
-    println!("bootstrapping tor...");
+    progress::say(format!("bootstrapping tor..."));
     if bridges.is_empty() {
-        println!("bridges: not configured");
+        progress::say(format!("bridges: not configured"));
     } else {
-        println!("bridges: active ({} configured)", bridges.len());
+        progress::say(format!("bridges: active ({} configured)", bridges.len()));
     }
     let start = std::time::Instant::now();
     let tor = TorClient::<PreferredRuntime>::create_bootstrapped(tor_config).await?;
     let elapsed = start.elapsed();
-    println!("tor bootstrapped in {:.1}s", elapsed.as_secs_f64());
+    progress::say(format!("tor bootstrapped in {:.1}s", elapsed.as_secs_f64()));
 
     if elapsed.as_secs() < 2 {
-        println!("(note: tor bootstrap was fast, probably using cached tor state)");
+        progress::say(format!("(note: tor bootstrap was fast, probably using cached tor state)"));
     }
 
     let auth_enabled = session.password.is_some();
