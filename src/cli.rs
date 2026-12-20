@@ -7,12 +7,15 @@ usage: circuitchat (listen | initiate <onion_addr>) [options]
        circuitchat --reset | --version | --help
 
 options:
-  --persist          keep your onion address and encrypted history between runs
+  --persist          keep your onion address, encrypted history, settings and
+                     bridges between runs
   --no-auth          don't use a session password
-  --bridge <line>    connect to tor through a bridge (repeat for more bridges)
+  --bridge <line>    connect to tor through a bridge (repeat for more bridges);
+                     with --persist, replaces the saved bridges
+  --no-bridges       don't use saved bridges, and forget them
   --timeout <mins>   end the session with a secure wipe after <mins> minutes
 
---reset deletes your saved history and tor state.";
+--reset deletes your saved history, settings and tor state.";
 
 #[derive(Debug, PartialEq)]
 pub enum Mode {
@@ -26,6 +29,7 @@ pub struct Options {
     pub persist: bool,
     pub auth: bool,
     pub bridges: Vec<String>,
+    pub no_bridges: bool,
     pub timeout_mins: u64,
 }
 
@@ -43,6 +47,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     let mut persist = false;
     let mut auth = true;
     let mut bridges = Vec::new();
+    let mut no_bridges = false;
     let mut timeout_mins = 0;
 
     let mut iter = args.iter();
@@ -53,6 +58,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--reset" => return Ok(Command::Reset),
             "--persist" => persist = true,
             "--no-auth" => auth = false,
+            "--no-bridges" => no_bridges = true,
             "--bridge" => {
                 let line = iter.next().ok_or("--bridge needs a bridge line")?;
                 bridges.push(line.clone());
@@ -74,11 +80,15 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
 
     let mode = mode.ok_or("choose listen or initiate")?;
+    if no_bridges && !bridges.is_empty() {
+        return Err("--bridge and --no-bridges cannot be used together".into());
+    }
     Ok(Command::Run(Options {
         mode,
         persist,
         auth,
         bridges,
+        no_bridges,
         timeout_mins,
     }))
 }
@@ -106,6 +116,7 @@ mod tests {
         assert!(!o.persist);
         assert!(o.auth);
         assert!(o.bridges.is_empty());
+        assert!(!o.no_bridges);
         assert_eq!(o.timeout_mins, 0);
     }
 
@@ -147,5 +158,6 @@ mod tests {
         assert!(parse_str("listen --persit").is_err());
         assert!(parse_str("listen listen").is_err());
         assert!(parse_str("listen initiate x.onion").is_err());
+        assert!(parse_str("listen --no-bridges --bridge x").is_err());
     }
 }

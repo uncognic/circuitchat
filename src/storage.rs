@@ -72,6 +72,11 @@ impl Storage {
                  direction TEXT NOT NULL CHECK (direction IN ('sent', 'received')),
                  content   BLOB NOT NULL,
                  timestamp INTEGER NOT NULL
+             );
+
+             CREATE TABLE IF NOT EXISTS prefs (
+                 id   INTEGER PRIMARY KEY CHECK (id = 1),
+                 data BLOB NOT NULL
              );",
         )?;
 
@@ -153,7 +158,7 @@ impl Storage {
     pub fn wipe(mut self) {
         let _ = self
             .conn
-            .execute_batch("DELETE FROM messages; DELETE FROM meta; VACUUM;");
+            .execute_batch("DELETE FROM messages; DELETE FROM prefs; DELETE FROM meta; VACUUM;");
 
         self.key.zeroize();
 
@@ -162,6 +167,29 @@ impl Storage {
             let _ = zero_and_delete_file(&self.path);
         }
     }
+    /// Saved preferences, stored encrypted as a single opaque row.
+    pub fn save_prefs(&self, data: &[u8]) -> Result<(), Box<dyn Error>> {
+        let encrypted = encrypt(&self.key, data)?;
+        self.conn.execute(
+            "INSERT INTO prefs (id, data) VALUES (1, ?1)
+             ON CONFLICT(id) DO UPDATE SET data = excluded.data",
+            rusqlite::params![encrypted],
+        )?;
+        Ok(())
+    }
+
+    pub fn load_prefs(&self) -> Result<Option<Vec<u8>>, Box<dyn Error>> {
+        let row: Option<Vec<u8>> = match self
+            .conn
+            .query_row("SELECT data FROM prefs WHERE id = 1", [], |row| row.get(0))
+        {
+            Ok(data) => Some(data),
+            Err(rusqlite::Error::QueryReturnedNoRows) => None,
+            Err(e) => return Err(e.into()),
+        };
+        row.map(|data| decrypt(&self.key, &data)).transpose()
+    }
+
     pub fn search_history(&self, term: &str) -> Result<Vec<Message>, Box<dyn Error>> {
     let mut statement = self.conn.prepare(
         "SELECT direction, content, timestamp FROM messages ORDER BY timestamp ASC, id ASC"
@@ -365,6 +393,29 @@ mod tests {
         let hits = s.search_history("hello").unwrap();
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].content, b"Hello World");
+    }
+
+    #[test]
+    fn prefs_roundtrip_encrypted_and_survive_clearing_history() {
+        let (_dir, path) = temp_db();
+        {
+            let s = Storage::open_at(path.clone(), "pass").unwrap();
+            assert_eq!(s.load_prefs().unwrap(), None);
+            s.save_prefs(b"first").unwrap();
+            s.save_prefs(b"bridge 192.0.2.1:443 SECRETFINGERPRINT").unwrap();
+            s.save_message(MessageDirection::Sent, b"hi").unwrap();
+            clear_history(Some(s)).unwrap();
+        }
+        let raw = std::fs::read(&path).unwrap();
+        let needle = b"SECRETFINGERPRINT";
+        assert!(!raw.windows(needle.len()).any(|w| w == needle));
+
+        let s = Storage::open_at(path, "pass").unwrap();
+        assert_eq!(
+            s.load_prefs().unwrap().as_deref(),
+            Some(&b"bridge 192.0.2.1:443 SECRETFINGERPRINT"[..])
+        );
+        assert!(s.load_history().unwrap().is_empty());
     }
 
     #[test]

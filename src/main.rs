@@ -19,6 +19,7 @@ mod files;
 mod fingerprint;
 mod noise_peer;
 mod paths;
+mod prefs;
 mod storage;
 mod tui;
 
@@ -148,7 +149,11 @@ where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sized + 'static,
 {
     let mut terminal = ratatui::init();
-    let mut app = tui::App::new(initial_status, tui::Settings::default());
+    let initial_settings = storage
+        .as_ref()
+        .map(|s| prefs::Prefs::load(s).settings)
+        .unwrap_or_default();
+    let mut app = tui::App::new(initial_status, initial_settings);
     app.session_fingerprint = Some(np.session_fingerprint.clone());
 
     let session_deadline_tokio = if session_timeout_mins > 0 {
@@ -551,6 +556,15 @@ where
                         }
                         if settings_before.read_receipts && !app.settings.read_receipts {
                             app.pending_delivery = 0;
+                        }
+                        if app.settings != settings_before {
+                            if let Some(ref s) = *storage {
+                                let mut saved = prefs::Prefs::load(s);
+                                saved.settings = app.settings;
+                                if let Err(e) = saved.save(s) {
+                                    app.status = format!("could not save settings: {}", e);
+                                }
+                            }
                         }
                         if app.settings.typing_indicators {
                                 let now_empty = app.input.is_empty();
@@ -1237,13 +1251,31 @@ async fn main() -> Result<(), Box<dyn Error>> {
         None
     };
 
-    let (tor_config, _ephemeral_dir) = build_tor_config(opts.persist, &opts.bridges)?;
+    // With --persist, bridges given on the command line replace the saved
+    // ones, --no-bridges forgets them, and otherwise the saved ones are used.
+    let bridges = match storage {
+        Some(ref s) => {
+            let mut saved = prefs::Prefs::load(s);
+            if !opts.bridges.is_empty() || opts.no_bridges {
+                if saved.bridges != opts.bridges {
+                    saved.bridges = opts.bridges.clone();
+                    saved.save(s)?;
+                }
+            } else if !saved.bridges.is_empty() {
+                println!("using saved bridges (--no-bridges to stop)");
+            }
+            saved.bridges
+        }
+        None => opts.bridges.clone(),
+    };
+
+    let (tor_config, _ephemeral_dir) = build_tor_config(opts.persist, &bridges)?;
 
     println!("bootstrapping tor...");
-    if opts.bridges.is_empty() {
+    if bridges.is_empty() {
         println!("bridges: not configured");
     } else {
-        println!("bridges: active ({} configured)", opts.bridges.len());
+        println!("bridges: active ({} configured)", bridges.len());
     }
     let start = std::time::Instant::now();
     let tor = TorClient::<PreferredRuntime>::create_bootstrapped(tor_config).await?;

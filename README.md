@@ -30,14 +30,17 @@ usage: circuitchat (listen | initiate <onion_addr>) [options]
        circuitchat --reset | --version | --help
 
 options:
-  --persist          keep your onion address and encrypted history between runs
+  --persist          keep your onion address, encrypted history, settings and
+                     bridges between runs
   --no-auth          don't use a session password
-  --bridge <line>    connect to tor through a bridge (repeat for more bridges)
+  --bridge <line>    connect to tor through a bridge (repeat for more bridges);
+                     with --persist, replaces the saved bridges
+  --no-bridges       don't use saved bridges, and forget them
   --timeout <mins>   end the session with a secure wipe after <mins> minutes
 ```
 
 ## Files
 - by default nothing is kept: tor state lives in a temporary directory that is removed on exit
-- `--persist` keeps your onion address and encrypted history in `~/.local/share/circuitchat` (windows: `%LOCALAPPDATA%\circuitchat\data`, macos: `~/Library/Application Support/circuitchat`)
+- `--persist` keeps your onion address, encrypted history, settings (alt+s) and bridges in `~/.local/share/circuitchat` (windows: `%LOCALAPPDATA%\circuitchat\data`, macos: `~/Library/Application Support/circuitchat`)
 - received files and chat exports go to a `circuitchat` folder inside your downloads folder
-- `/panic` or ctrl+w wipes all of the above and exits; `--reset` deletes saved history and tor state
+- `/panic` or ctrl+w wipes all of the above and exits; `--reset` deletes saved history, settings and tor state
