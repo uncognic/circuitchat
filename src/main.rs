@@ -49,10 +49,15 @@ const IDLE_AWAY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 // listener waits before accepting the next one: 2s, 4s, 8s, ... up to 5 min.
 const AUTH_BACKOFF_MAX_SECS: u64 = 300;
 
+/// How Tor was started, for /status.
+#[derive(Clone, Copy)]
+struct TorInfo {
+    bootstrap_secs: f64,
+    bridges: usize,
+}
+
 struct StatusContext {
-    bootstrap_secs: Option<f64>,
-    bridges_configured: usize,
-    bridges_active: bool,
+    tor: TorInfo,
     identity_persist: bool,
     onion_addr: Option<String>,
     history_saving: bool,
@@ -710,19 +715,13 @@ where
                                 );
                             } else if text == "/status" {
                                 let ts = tui::now_timestamp();
-                                let bs_line = if let Some(s) = status_ctx.bootstrap_secs {
-                                    format!("[status] tor: connected ({:.1}s bootstrap)", s)
-                                } else {
-                                    "[status] tor: connected".to_string()
-                                };
-
-                                let bridges_line = if status_ctx.bridges_active {
-                                    format!(
-                                        "[status] bridges: active ({} configured)",
-                                        status_ctx.bridges_configured
-                                    )
-                                } else {
-                                    "[status] bridges: not configured".to_string()
+                                let bs_line = format!(
+                                    "[status] tor: connected ({:.1}s bootstrap)",
+                                    status_ctx.tor.bootstrap_secs
+                                );
+                                let bridges_line = match status_ctx.tor.bridges {
+                                    0 => "[status] bridges: not used".to_string(),
+                                    n => format!("[status] bridges: in use ({} configured)", n),
                                 };
                                 if let Some(ref addr) = status_ctx.onion_addr {
                                     app.add_plain_message(
@@ -939,6 +938,7 @@ where
 
 async fn run_initiator(
     tor: &TorClient<PreferredRuntime>,
+    tor_info: TorInfo,
     peer_onion: &str,
     mut storage: Option<Storage>,
     auth_enabled: bool,
@@ -994,9 +994,7 @@ async fn run_initiator(
                 };
                 np.auth_initiator(auth_pw.as_deref()).await?;
                 let mut status_ctx = StatusContext {
-                    bootstrap_secs: None,
-                    bridges_configured: 0,
-                    bridges_active: false,
+                    tor: tor_info,
                     identity_persist: storage.is_some(),
                     onion_addr: None,
                     history_saving: storage.is_some(),
@@ -1025,6 +1023,7 @@ async fn run_initiator(
 
 async fn run_responder(
     tor: &TorClient<PreferredRuntime>,
+    tor_info: TorInfo,
     mut storage: Option<Storage>,
     auth_enabled: bool,
     password: String,
@@ -1143,9 +1142,7 @@ async fn run_responder(
         let status = "connected".to_string();
 
         let mut status_ctx = StatusContext {
-            bootstrap_secs: None,
-            bridges_configured: 0,
-            bridges_active: false,
+            tor: tor_info,
             identity_persist: storage.is_some(),
             onion_addr: Some(addr_str.clone()),
             history_saving: storage.is_some(),
@@ -1432,14 +1429,18 @@ async fn run_session(session: Session) -> Result<(), Box<dyn Error>> {
         progress::say(format!("(note: tor bootstrap was fast, probably using cached tor state)"));
     }
 
+    let tor_info = TorInfo {
+        bootstrap_secs: elapsed.as_secs_f64(),
+        bridges: bridges.len(),
+    };
     let auth_enabled = session.password.is_some();
     let password = session.password.unwrap_or_default();
     match session.mode {
         cli::Mode::Initiate(ref peer) => {
-            run_initiator(&tor, peer, session.storage, auth_enabled, password, session.timeout_mins).await?;
+            run_initiator(&tor, tor_info, peer, session.storage, auth_enabled, password, session.timeout_mins).await?;
         }
         cli::Mode::Listen => {
-            run_responder(&tor, session.storage, auth_enabled, password, session.timeout_mins).await?;
+            run_responder(&tor, tor_info, session.storage, auth_enabled, password, session.timeout_mins).await?;
         }
     }
 
