@@ -14,18 +14,28 @@ use ratatui::{
 };
 use zeroize::Zeroize;
 
-use crate::cli::{Mode, normalize_onion};
+use crate::cli::{Mode, check_bridge, normalize_onion};
 use crate::paths::is_valid_profile_name;
+
+/// Choices for "end session after", in minutes; 0 is never.
+const TIMEOUTS: [u64; 6] = [0, 15, 30, 60, 120, 240];
 
 /// Access to the profiles on disk, behind a trait so tests can fake it.
 pub trait Profiles {
     /// An opened profile's history database.
     type Store;
     fn list(&self) -> Vec<String>;
-    /// Opens a profile, creating it if it does not exist. Returns its store
-    /// and the address it last connected to.
-    fn open(&self, name: &str, passphrase: &str) -> Result<(Self::Store, Option<String>), String>;
+    /// Opens a profile, creating it if it does not exist.
+    fn open(&self, name: &str, passphrase: &str) -> Result<(Self::Store, Saved), String>;
     fn delete(&self, name: &str) -> Result<(), String>;
+}
+
+/// What an opened profile remembers.
+#[derive(Debug, Default)]
+pub struct Saved {
+    /// The address it last connected to.
+    pub peer: Option<String>,
+    pub bridges: Vec<String>,
 }
 
 pub struct Opened<S> {
@@ -41,12 +51,29 @@ pub struct Start<S> {
     pub profile: Option<Opened<S>>,
     /// None to chat without a session password.
     pub password: Option<String>,
+    /// With a profile, this replaces its saved bridges.
+    pub bridges: Vec<String>,
+    /// 0 for no time limit.
+    pub timeout_mins: u64,
 }
 
 pub enum Step<S> {
     Continue,
     Quit,
     Start(Start<S>),
+}
+
+/// A session being set up: the profile, if any, and its options.
+struct Setup<S> {
+    profile: Option<Opened<S>>,
+    bridges: Vec<String>,
+    timeout_mins: u64,
+}
+
+impl<S> Setup<S> {
+    fn new(profile: Option<Opened<S>>, bridges: Vec<String>) -> Self {
+        Setup { profile, bridges, timeout_mins: 0 }
+    }
 }
 
 enum Screen<S> {
@@ -56,33 +83,62 @@ enum Screen<S> {
     NewPassphrase { name: String, input: String },
     ConfirmPassphrase { name: String, first: String, input: String },
     Delete { name: String },
-    Connect { profile: Option<Opened<S>>, cursor: usize },
-    Address { profile: Option<Opened<S>>, input: String },
-    Password { profile: Option<Opened<S>>, mode: Mode, input: String },
+    Connect { setup: Setup<S>, cursor: usize },
+    Bridges { setup: Setup<S>, cursor: usize },
+    AddBridge { setup: Setup<S>, input: String },
+    Address { setup: Setup<S>, input: String },
+    Password { setup: Setup<S>, mode: Mode, input: String },
 }
 
+#[derive(Clone, PartialEq)]
 enum Action {
     Reconnect(String),
     NewAddress,
     Listen,
+    Bridges,
+    Timeout,
 }
 
-fn connect_actions<S>(profile: &Option<Opened<S>>) -> Vec<(String, Action)> {
+fn connect_actions<S>(setup: &Setup<S>) -> Vec<(String, Action)> {
     let mut actions = Vec::new();
-    if let Some(peer) = profile.as_ref().and_then(|p| p.peer.clone()) {
+    if let Some(peer) = setup.profile.as_ref().and_then(|p| p.peer.clone()) {
         actions.push((format!("connect to {}", short_onion(&peer)), Action::Reconnect(peer)));
         actions.push(("connect to a different address".to_string(), Action::NewAddress));
     } else {
         actions.push(("connect to an address".to_string(), Action::NewAddress));
     }
     actions.push(("listen for a connection".to_string(), Action::Listen));
+    let bridges = match setup.bridges.len() {
+        0 => "none".to_string(),
+        n => n.to_string(),
+    };
+    actions.push((format!("bridges: {}", bridges), Action::Bridges));
+    let timeout = match setup.timeout_mins {
+        0 => "never".to_string(),
+        m => format!("{} minutes", m),
+    };
+    actions.push((format!("end session after: {}", timeout), Action::Timeout));
     actions
+}
+
+fn next_timeout(current: u64, forward: bool) -> u64 {
+    let i = TIMEOUTS.iter().position(|&t| t == current).unwrap_or(0);
+    let n = TIMEOUTS.len();
+    TIMEOUTS[if forward { (i + 1) % n } else { (i + n - 1) % n }]
 }
 
 fn short_onion(addr: &str) -> String {
     match addr.get(..8) {
         Some(start) if addr.len() > 16 => format!("{}...onion", start),
         _ => addr.to_string(),
+    }
+}
+
+fn shorten(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        format!("{}...", text.chars().take(max.saturating_sub(3)).collect::<String>())
     }
 }
 
@@ -143,6 +199,11 @@ impl<P: Profiles> Launcher<P> {
         step
     }
 
+    fn opened(&self, name: String, store: P::Store, saved: Saved) -> Screen<P::Store> {
+        let profile = Opened { name, store, peer: saved.peer };
+        Screen::Connect { setup: Setup::new(Some(profile), saved.bridges), cursor: 0 }
+    }
+
     fn next(&mut self, screen: Screen<P::Store>, key: KeyEvent) -> (Screen<P::Store>, Step<P::Store>) {
         use Step::Continue;
         match screen {
@@ -164,7 +225,7 @@ impl<P: Profiles> Launcher<P> {
                         } else if self.cursor == new_profile {
                             Screen::NewName { input: String::new() }
                         } else {
-                            Screen::Connect { profile: None, cursor: 0 }
+                            Screen::Connect { setup: Setup::new(None, Vec::new()), cursor: 0 }
                         };
                         return (screen, Continue);
                     }
@@ -186,10 +247,7 @@ impl<P: Profiles> Launcher<P> {
                     let opened = self.profiles.open(&name, &input);
                     input.zeroize();
                     match opened {
-                        Ok((store, peer)) => {
-                            let profile = Some(Opened { name, store, peer });
-                            (Screen::Connect { profile, cursor: 0 }, Continue)
-                        }
+                        Ok((store, saved)) => (self.opened(name, store, saved), Continue),
                         Err(e) => {
                             self.error = Some(e);
                             (Screen::Unlock { name, input }, Continue)
@@ -258,12 +316,11 @@ impl<P: Profiles> Launcher<P> {
                     first.zeroize();
                     self.refresh();
                     match opened {
-                        Ok((store, peer)) => {
+                        Ok((store, saved)) => {
                             if let Some(i) = self.names.iter().position(|n| *n == name) {
                                 self.cursor = i;
                             }
-                            let profile = Some(Opened { name, store, peer });
-                            (Screen::Connect { profile, cursor: 0 }, Continue)
+                            (self.opened(name, store, saved), Continue)
                         }
                         Err(e) => {
                             self.error = Some(format!("could not create the profile: {}", e));
@@ -287,58 +344,126 @@ impl<P: Profiles> Launcher<P> {
                 (Screen::Home, Continue)
             }
 
-            Screen::Connect { profile, mut cursor } => {
-                let mut actions = connect_actions(&profile);
-                match key.code {
-                    KeyCode::Esc => (Screen::Home, Continue),
-                    KeyCode::Enter => match actions.swap_remove(cursor).1 {
-                        Action::Reconnect(peer) => (
-                            Screen::Password { profile, mode: Mode::Initiate(peer), input: String::new() },
-                            Continue,
-                        ),
-                        Action::NewAddress => (Screen::Address { profile, input: String::new() }, Continue),
-                        Action::Listen => (
-                            Screen::Password { profile, mode: Mode::Listen, input: String::new() },
-                            Continue,
-                        ),
-                    },
+            Screen::Connect { mut setup, mut cursor } => {
+                let actions = connect_actions(&setup);
+                let action = actions[cursor].1.clone();
+                match (key.code, action) {
+                    (KeyCode::Esc, _) => (Screen::Home, Continue),
+                    (KeyCode::Enter, Action::Reconnect(peer)) => (
+                        Screen::Password { setup, mode: Mode::Initiate(peer), input: String::new() },
+                        Continue,
+                    ),
+                    (KeyCode::Enter, Action::NewAddress) => {
+                        (Screen::Address { setup, input: String::new() }, Continue)
+                    }
+                    (KeyCode::Enter, Action::Listen) => (
+                        Screen::Password { setup, mode: Mode::Listen, input: String::new() },
+                        Continue,
+                    ),
+                    (KeyCode::Enter, Action::Bridges) => (Screen::Bridges { setup, cursor: 0 }, Continue),
+                    (KeyCode::Enter | KeyCode::Right | KeyCode::Char('l'), Action::Timeout) => {
+                        setup.timeout_mins = next_timeout(setup.timeout_mins, true);
+                        (Screen::Connect { setup, cursor }, Continue)
+                    }
+                    (KeyCode::Left | KeyCode::Char('h'), Action::Timeout) => {
+                        setup.timeout_mins = next_timeout(setup.timeout_mins, false);
+                        (Screen::Connect { setup, cursor }, Continue)
+                    }
                     _ => {
                         move_cursor(&mut cursor, actions.len(), &key);
-                        (Screen::Connect { profile, cursor }, Continue)
+                        (Screen::Connect { setup, cursor }, Continue)
                     }
                 }
             }
 
-            Screen::Address { profile, mut input } => match key.code {
-                KeyCode::Esc => (Screen::Connect { profile, cursor: 0 }, Continue),
-                KeyCode::Enter => match normalize_onion(&input) {
-                    Ok(addr) => (
-                        Screen::Password { profile, mode: Mode::Initiate(addr), input: String::new() },
-                        Continue,
-                    ),
-                    Err(_) => {
-                        self.error = Some("not an onion address (56 characters a-z and 2-7)".into());
-                        (Screen::Address { profile, input }, Continue)
+            Screen::Bridges { mut setup, mut cursor } => {
+                let add = setup.bridges.len();
+                match key.code {
+                    KeyCode::Esc => {
+                        let cursor = connect_actions(&setup)
+                            .iter()
+                            .position(|(_, a)| *a == Action::Bridges)
+                            .unwrap_or(0);
+                        (Screen::Connect { setup, cursor }, Continue)
+                    }
+                    KeyCode::Char('a') => (Screen::AddBridge { setup, input: String::new() }, Continue),
+                    KeyCode::Enter if cursor == add => {
+                        (Screen::AddBridge { setup, input: String::new() }, Continue)
+                    }
+                    KeyCode::Char('d') | KeyCode::Delete if cursor < add => {
+                        setup.bridges.remove(cursor);
+                        (Screen::Bridges { setup, cursor }, Continue)
+                    }
+                    _ => {
+                        move_cursor(&mut cursor, add + 1, &key);
+                        (Screen::Bridges { setup, cursor }, Continue)
+                    }
+                }
+            }
+
+            Screen::AddBridge { mut setup, mut input } => match key.code {
+                KeyCode::Esc => {
+                    let cursor = setup.bridges.len();
+                    (Screen::Bridges { setup, cursor }, Continue)
+                }
+                KeyCode::Enter => match check_bridge(&input) {
+                    Ok(line) if setup.bridges.contains(&line) => {
+                        self.error = Some("that bridge is already in the list".into());
+                        (Screen::AddBridge { setup, input }, Continue)
+                    }
+                    Ok(line) => {
+                        setup.bridges.push(line);
+                        let cursor = setup.bridges.len();
+                        (Screen::Bridges { setup, cursor }, Continue)
+                    }
+                    Err(e) => {
+                        self.error = Some(e);
+                        (Screen::AddBridge { setup, input }, Continue)
                     }
                 },
                 _ => {
                     edit(&mut input, &key);
-                    (Screen::Address { profile, input }, Continue)
+                    (Screen::AddBridge { setup, input }, Continue)
                 }
             },
 
-            Screen::Password { profile, mode, mut input } => match key.code {
+            Screen::Address { setup, mut input } => match key.code {
+                KeyCode::Esc => (Screen::Connect { setup, cursor: 0 }, Continue),
+                KeyCode::Enter => match normalize_onion(&input) {
+                    Ok(addr) => (
+                        Screen::Password { setup, mode: Mode::Initiate(addr), input: String::new() },
+                        Continue,
+                    ),
+                    Err(_) => {
+                        self.error = Some("not an onion address (56 characters a-z and 2-7)".into());
+                        (Screen::Address { setup, input }, Continue)
+                    }
+                },
+                _ => {
+                    edit(&mut input, &key);
+                    (Screen::Address { setup, input }, Continue)
+                }
+            },
+
+            Screen::Password { setup, mode, mut input } => match key.code {
                 KeyCode::Esc => {
                     input.zeroize();
-                    (Screen::Connect { profile, cursor: 0 }, Continue)
+                    (Screen::Connect { setup, cursor: 0 }, Continue)
                 }
                 KeyCode::Enter => {
                     let password = if input.is_empty() { None } else { Some(input) };
-                    (Screen::Home, Step::Start(Start { mode, profile, password }))
+                    let start = Start {
+                        mode,
+                        profile: setup.profile,
+                        password,
+                        bridges: setup.bridges,
+                        timeout_mins: setup.timeout_mins,
+                    };
+                    (Screen::Home, Step::Start(start))
                 }
                 _ => {
                     edit(&mut input, &key);
-                    (Screen::Password { profile, mode, input }, Continue)
+                    (Screen::Password { setup, mode, input }, Continue)
                 }
             },
         }
@@ -417,29 +542,65 @@ impl<P: Profiles> Launcher<P> {
                 lines.push(note("are deleted for good."));
                 ("delete profile".to_string(), "y: delete - any other key: keep")
             }
-            Screen::Connect { profile, cursor } => {
-                if profile.is_none() {
+            Screen::Connect { setup, cursor } => {
+                if setup.profile.is_none() {
                     lines.push(note("a new onion address, nothing saved"));
                     lines.push(Line::from(""));
                 }
-                for (i, (text, _)) in connect_actions(profile).into_iter().enumerate() {
-                    lines.push(item(text, i == *cursor));
+                let actions = connect_actions(setup);
+                for (i, (text, action)) in actions.iter().enumerate() {
+                    if *action == Action::Bridges {
+                        lines.push(Line::from(""));
+                    }
+                    lines.push(item(text.clone(), i == *cursor));
                 }
-                (session_title(profile), "enter: choose - esc: back")
+                let hint = if actions[*cursor].1 == Action::Timeout {
+                    "enter or left/right: change - esc: back"
+                } else {
+                    "enter: choose - esc: back"
+                };
+                (session_title(setup), hint)
             }
-            Screen::Address { profile, input } => {
+            Screen::Bridges { setup, cursor } => {
+                lines.push(note("bridges help reach tor where it is blocked."));
+                if setup.profile.is_some() {
+                    lines.push(note("saved with this profile."));
+                } else {
+                    lines.push(note("used for this session only."));
+                }
+                lines.push(Line::from(""));
+                for (i, bridge) in setup.bridges.iter().enumerate() {
+                    lines.push(item(shorten(bridge, 52), i == *cursor));
+                }
+                lines.push(item("+ add a bridge".into(), *cursor == setup.bridges.len()));
+                let hint = if *cursor < setup.bridges.len() {
+                    "a: add - d: delete - esc: back"
+                } else {
+                    "enter: add - esc: back"
+                };
+                (format!("{} - bridges", session_title(setup)), hint)
+            }
+            Screen::AddBridge { setup, input } => {
+                lines.push(note("paste a bridge line, for example:"));
+                lines.push(note("  192.0.2.1:443 4352E58420E68F5F40BF7C74FADDCCD9D1349413"));
+                lines.push(note("obfs4 and other transports are not supported yet."));
+                lines.push(Line::from(""));
+                lines.push(field("> ", input, false));
+                (format!("{} - add bridge", session_title(setup)), "enter: add - esc: back")
+            }
+            Screen::Address { setup, input } => {
                 lines.push(note("your peer's onion address:"));
                 lines.push(field("> ", input, false));
-                (session_title(profile), "enter: next - esc: back")
+                (session_title(setup), "enter: next - esc: back")
             }
-            Screen::Password { profile, input, .. } => {
+            Screen::Password { setup, input, .. } => {
                 lines.push(note("both sides must enter the same session password."));
                 lines.push(Line::from(""));
                 lines.push(field("session password: ", input, true));
                 lines.push(Line::from(""));
                 lines.push(note("leave it empty to chat without one; your peer"));
                 lines.push(note("must then do the same."));
-                (session_title(profile), "enter: start - esc: back")
+                (session_title(setup), "enter: start - esc: back")
             }
         };
         if let Some(ref e) = self.error {
@@ -450,7 +611,7 @@ impl<P: Profiles> Launcher<P> {
         lines.push(note(hint));
 
         let area = frame.area();
-        let width = 60u16.min(area.width);
+        let width = 64u16.min(area.width);
         let inner = width.saturating_sub(2).max(1) as usize;
         let rows: usize = lines.iter().map(|l| l.width().max(1).div_ceil(inner)).sum();
         let height = (rows as u16 + 2).min(area.height);
@@ -472,9 +633,9 @@ impl<P: Profiles> Launcher<P> {
     }
 }
 
-fn session_title<S>(profile: &Option<Opened<S>>) -> String {
-    match profile {
-        Some(p) => format!("profile {}", p.name),
+fn session_title<S>(setup: &Setup<S>) -> String {
+    match setup.profile {
+        Some(ref p) => format!("profile {}", p.name),
         None => "temporary session".to_string(),
     }
 }
@@ -514,8 +675,10 @@ mod tests {
     use std::cell::RefCell;
 
     const PEER: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
+    const BRIDGE: &str = "192.0.2.1:443 4352E58420E68F5F40BF7C74FADDCCD9D1349413";
 
-    /// Profiles in memory; every existing profile's passphrase is "secret".
+    /// Profiles in memory; every existing profile's passphrase is "secret",
+    /// and it remembers PEER and BRIDGE.
     struct Fake {
         names: RefCell<Vec<String>>,
     }
@@ -527,15 +690,16 @@ mod tests {
             names.sort();
             names
         }
-        fn open(&self, name: &str, passphrase: &str) -> Result<(String, Option<String>), String> {
+        fn open(&self, name: &str, passphrase: &str) -> Result<(String, Saved), String> {
             if !self.names.borrow().iter().any(|n| n == name) {
                 self.names.borrow_mut().push(name.to_string());
-                return Ok((name.to_string(), None));
+                return Ok((name.to_string(), Saved::default()));
             }
             if passphrase != "secret" {
                 return Err("wrong passphrase".into());
             }
-            Ok((name.to_string(), Some(PEER.to_string())))
+            let saved = Saved { peer: Some(PEER.into()), bridges: vec![BRIDGE.into()] };
+            Ok((name.to_string(), saved))
         }
         fn delete(&self, name: &str) -> Result<(), String> {
             self.names.borrow_mut().retain(|n| n != name);
@@ -580,25 +744,51 @@ mod tests {
         buffer.content().iter().map(|c| c.symbol()).collect()
     }
 
+    /// Moves the connect menu's cursor to the item starting with `text`.
+    fn select(l: &mut Launcher<Fake>, text: &str) {
+        let Screen::Connect { ref setup, .. } = l.screen else {
+            panic!("not on the connect menu");
+        };
+        let target = connect_actions(setup)
+            .iter()
+            .position(|(t, _)| t.starts_with(text))
+            .unwrap_or_else(|| panic!("no item {:?}", text));
+        for _ in 0..10 {
+            press(l, KeyCode::Up);
+        }
+        for _ in 0..target {
+            press(l, KeyCode::Down);
+        }
+    }
+
+    fn temporary_session(l: &mut Launcher<Fake>) {
+        for _ in 0..10 {
+            press(l, KeyCode::Down);
+        }
+        press(l, KeyCode::Enter);
+        assert!(matches!(l.screen, Screen::Connect { setup: Setup { profile: None, .. }, .. }));
+    }
+
     #[test]
     fn temporary_listen_without_a_password() {
         let mut l = launcher(&[]);
-        press(&mut l, KeyCode::Down); // past "+ new profile"
-        press(&mut l, KeyCode::Enter);
-        press(&mut l, KeyCode::Down); // past "connect to an address"
+        temporary_session(&mut l);
+        select(&mut l, "listen");
         press(&mut l, KeyCode::Enter);
         let s = start(press(&mut l, KeyCode::Enter));
         assert_eq!(s.mode, Mode::Listen);
         assert!(s.profile.is_none());
         assert!(s.password.is_none());
+        assert!(s.bridges.is_empty());
+        assert_eq!(s.timeout_mins, 0);
     }
 
     #[test]
     fn temporary_connect_checks_the_address() {
         let mut l = launcher(&[]);
-        press(&mut l, KeyCode::Down);
+        temporary_session(&mut l);
+        select(&mut l, "connect to an address");
         press(&mut l, KeyCode::Enter);
-        press(&mut l, KeyCode::Enter); // connect to an address
         type_text(&mut l, "abc.onion");
         press(&mut l, KeyCode::Enter);
         assert!(l.error.is_some());
@@ -613,7 +803,7 @@ mod tests {
     }
 
     #[test]
-    fn opening_a_profile_offers_its_last_peer() {
+    fn opening_a_profile_offers_its_last_peer_and_bridges() {
         let mut l = launcher(&["alice"]);
         press(&mut l, KeyCode::Enter);
         type_text(&mut l, "nope");
@@ -622,13 +812,66 @@ mod tests {
         assert!(matches!(l.screen, Screen::Unlock { ref input, .. } if input.is_empty()));
         type_text(&mut l, "secret");
         press(&mut l, KeyCode::Enter);
-        assert!(render(&l).contains("connect to pg6mmjiy...onion"));
+        let screen = render(&l);
+        assert!(screen.contains("connect to pg6mmjiy...onion"));
+        assert!(screen.contains("bridges: 1"));
         press(&mut l, KeyCode::Enter);
         type_text(&mut l, "pw");
         let s = start(press(&mut l, KeyCode::Enter));
         assert_eq!(s.mode, Mode::Initiate(PEER.into()));
+        assert_eq!(s.bridges, vec![BRIDGE]);
         let profile = s.profile.unwrap();
         assert_eq!((profile.name.as_str(), profile.store.as_str()), ("alice", "alice"));
+    }
+
+    #[test]
+    fn bridges_can_be_added_and_removed() {
+        let mut l = launcher(&[]);
+        temporary_session(&mut l);
+        select(&mut l, "bridges");
+        press(&mut l, KeyCode::Enter);
+        assert!(render(&l).contains("used for this session only"));
+        press(&mut l, KeyCode::Enter); // "+ add a bridge"
+        type_text(&mut l, "1.2.3.4:443 AAAA");
+        press(&mut l, KeyCode::Enter);
+        assert!(l.error.as_deref().unwrap().starts_with("not a valid bridge line"));
+        clear(&mut l);
+        type_text(&mut l, BRIDGE);
+        press(&mut l, KeyCode::Enter);
+        press(&mut l, KeyCode::Char('a'));
+        type_text(&mut l, BRIDGE);
+        press(&mut l, KeyCode::Enter);
+        assert!(l.error.as_deref().unwrap().contains("already"));
+        press(&mut l, KeyCode::Esc);
+        press(&mut l, KeyCode::Esc);
+        assert!(render(&l).contains("bridges: 1"));
+
+        // delete it again
+        press(&mut l, KeyCode::Enter);
+        press(&mut l, KeyCode::Up);
+        press(&mut l, KeyCode::Char('d'));
+        press(&mut l, KeyCode::Esc);
+        assert!(render(&l).contains("bridges: none"));
+    }
+
+    #[test]
+    fn the_session_timer_cycles_and_is_passed_on() {
+        let mut l = launcher(&[]);
+        temporary_session(&mut l);
+        select(&mut l, "end session after");
+        press(&mut l, KeyCode::Enter);
+        press(&mut l, KeyCode::Right);
+        assert!(render(&l).contains("end session after: 30 minutes"));
+        press(&mut l, KeyCode::Left);
+        press(&mut l, KeyCode::Left);
+        press(&mut l, KeyCode::Left);
+        assert!(render(&l).contains("end session after: 240 minutes"));
+        press(&mut l, KeyCode::Right);
+        press(&mut l, KeyCode::Right);
+        select(&mut l, "listen");
+        press(&mut l, KeyCode::Enter);
+        let s = start(press(&mut l, KeyCode::Enter));
+        assert_eq!(s.timeout_mins, 15);
     }
 
     #[test]
@@ -657,7 +900,11 @@ mod tests {
         press(&mut l, KeyCode::Enter);
         type_text(&mut l, "one");
         press(&mut l, KeyCode::Enter);
-        assert!(matches!(l.screen, Screen::Connect { profile: Some(ref p), .. } if p.name == "bob"));
+        assert!(matches!(
+            l.screen,
+            Screen::Connect { setup: Setup { profile: Some(ref p), .. }, .. } if p.name == "bob"
+        ));
+        assert!(render(&l).contains("bridges: none"));
         assert_eq!(l.names, vec!["alice", "bob"]);
         assert_eq!(l.cursor, 1);
     }

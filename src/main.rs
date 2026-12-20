@@ -1230,11 +1230,15 @@ impl launcher::Profiles for DiskProfiles {
         paths::list_profiles().unwrap_or_default()
     }
 
-    fn open(&self, name: &str, passphrase: &str) -> Result<(Storage, Option<String>), String> {
+    fn open(&self, name: &str, passphrase: &str) -> Result<(Storage, launcher::Saved), String> {
         let db = paths::profile_db_path(name).map_err(|e| e.to_string())?;
         let storage = Storage::open(db, passphrase).map_err(|e| e.to_string())?;
-        let peer = prefs::Prefs::load(&storage).peer;
-        Ok((storage, peer))
+        let prefs = prefs::Prefs::load(&storage);
+        let saved = launcher::Saved {
+            peer: prefs.peer,
+            bridges: prefs.bridges,
+        };
+        Ok((storage, saved))
     }
 
     fn delete(&self, name: &str) -> Result<(), String> {
@@ -1294,14 +1298,16 @@ fn session_from_start_screen(start: launcher::Start<Storage>) -> Session {
         Some(opened) => (Some(opened.name), Some(opened.store)),
         None => (None, None),
     };
+    // The start screen showed the profile's saved bridges for editing, so
+    // its list replaces them, even when it is now empty.
     Session {
         mode: start.mode,
         profile,
         storage,
         password: start.password,
-        bridges: Vec::new(),
-        no_bridges: false,
-        timeout_mins: 0,
+        no_bridges: start.bridges.is_empty(),
+        bridges: start.bridges,
+        timeout_mins: start.timeout_mins,
     }
 }
 

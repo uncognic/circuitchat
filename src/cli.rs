@@ -69,6 +69,24 @@ pub fn normalize_onion(addr: &str) -> Result<String, String> {
     }
 }
 
+/// Checks a bridge line the way Tor will read it, so a typo is caught
+/// before Tor starts instead of after.
+pub fn check_bridge(line: &str) -> Result<String, String> {
+    let line = line.trim();
+    line.parse::<arti_client::config::BridgeConfigBuilder>()
+        .map_err(|e| format!("not a valid bridge line: {}", e))?;
+    // A line that starts with a transport name (obfs4, snowflake, ...)
+    // needs that transport's program, which circuitchat does not set up.
+    let first = line.split_whitespace().next().unwrap_or_default();
+    if first.parse::<std::net::SocketAddr>().is_err() {
+        return Err(format!(
+            "{} bridges are not supported yet: use a plain bridge (address:port fingerprint)",
+            first
+        ));
+    }
+    Ok(line.to_string())
+}
+
 /// Parses the arguments after the program name.
 pub fn parse(args: &[String]) -> Result<Command, String> {
     if args.is_empty() {
@@ -106,7 +124,7 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
             "--no-bridges" => no_bridges = true,
             "--bridge" => {
                 let line = iter.next().ok_or("--bridge needs a bridge line")?;
-                bridges.push(line.clone());
+                bridges.push(check_bridge(line)?);
             }
             "--timeout" => {
                 let value = iter.next().ok_or("--timeout needs a number of minutes")?;
@@ -166,6 +184,9 @@ mod tests {
 
     const ADDR: &str = "pg6mmjiyjmcrsslvykfwnntlaru7p5svn6y2ymmju6nubxndf4pscryd.onion";
 
+    const BRIDGE_1: &str = "192.0.2.1:443 4352E58420E68F5F40BF7C74FADDCCD9D1349413";
+    const BRIDGE_2: &str = "192.0.2.2:9001 0123456789ABCDEF0123456789ABCDEF01234567";
+
     fn run(s: &str) -> Options {
         match parse_str(s) {
             Ok(Command::Run(o)) => o,
@@ -195,14 +216,25 @@ mod tests {
 
     #[test]
     fn bridges_can_be_repeated() {
-        let args: Vec<String> = ["listen", "--bridge", "1.2.3.4:443 AAAA", "--bridge", "5.6.7.8:9001 BBBB"]
+        let args: Vec<String> = ["listen", "--bridge", BRIDGE_1, "--bridge", BRIDGE_2]
             .iter()
             .map(|s| s.to_string())
             .collect();
         let Ok(Command::Run(o)) = parse(&args) else {
             panic!("expected options");
         };
-        assert_eq!(o.bridges, vec!["1.2.3.4:443 AAAA", "5.6.7.8:9001 BBBB"]);
+        assert_eq!(o.bridges, vec![BRIDGE_1, BRIDGE_2]);
+    }
+
+    #[test]
+    fn bridge_lines_are_checked() {
+        assert_eq!(check_bridge(&format!("  {} ", BRIDGE_1)), Ok(BRIDGE_1.into()));
+        assert!(check_bridge("1.2.3.4:443 AAAA").is_err());
+        assert!(check_bridge("[2001:db8::1]:443 4352E58420E68F5F40BF7C74FADDCCD9D1349413").is_ok());
+        let obfs4 = "obfs4 192.0.2.3:80 0123456789ABCDEF0123456789ABCDEF01234567 cert=AAAA iat-mode=0";
+        assert!(check_bridge(obfs4).unwrap_err().starts_with("obfs4 bridges are not supported"));
+        assert!(check_bridge("").is_err());
+        assert!(parse_str("listen --bridge nonsense").is_err());
     }
 
     #[test]
