@@ -2,7 +2,7 @@
 # https://1707070.xyz/openpgp/openpgp.txt
 
 pkgname=circuitchat-bin
-pkgver=2.1.0
+pkgver=2.2.0
 pkgrel=1
 pkgdesc="Encrypted peer-to-peer chat over Tor"
 arch=('x86_64')
