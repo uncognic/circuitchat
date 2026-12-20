@@ -1,5 +1,5 @@
 use crate::storage::MessageDirection;
-use chrono::{Local, TimeZone, Utc};
+use chrono::{Local, TimeZone};
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::{
     Frame,
@@ -60,6 +60,15 @@ impl TransferProgress {
     }
 }
 
+/// In-session toggles. Every session starts with all of them off.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct Settings {
+    pub typing_indicators: bool,
+    pub read_receipts: bool,
+    pub message_sound: bool,
+    pub mention_sound: bool,
+}
+
 pub struct App {
     pub messages: Vec<ChatMessage>,
     pub input: String,
@@ -76,17 +85,12 @@ pub struct App {
     pub peer_away: bool,
     pub pending_delivery: usize,
     pub session_fingerprint: Option<String>,
-    pub message_notification_sound: bool,
-    pub mention_notification_sound: bool,
+    pub settings: Settings,
     pub session_deadline: Option<std::time::Instant>,
 }
 
 impl App {
-    pub fn new(
-        status: &str,
-        message_notification_sound: bool,
-        mention_notification_sound: bool,
-    ) -> Self {
+    pub fn new(status: &str, settings: Settings) -> Self {
         Self {
             messages: Vec::new(),
             input: String::new(),
@@ -103,8 +107,7 @@ impl App {
             peer_away: false,
             pending_delivery: 0,
             session_fingerprint: None,
-            message_notification_sound,
-            mention_notification_sound,
+            settings,
             session_deadline: None,
         }
     }
@@ -112,8 +115,8 @@ impl App {
     pub fn add_message(&mut self, direction: MessageDirection, content: Vec<(String, Option<Style>)>, timestamp: String) {
         let full_text: String = content.iter().map(|(s, _)| s.as_str()).collect();
         let should_bell = matches!(direction, MessageDirection::Received)
-            && (self.message_notification_sound
-                || (full_text.contains("@peer") && self.mention_notification_sound));
+            && (self.settings.message_sound
+                || (full_text.contains("@peer") && self.settings.mention_sound));
 
         self.messages.push(ChatMessage {
             direction,
@@ -635,76 +638,17 @@ impl App {
     }
 }
 
-pub fn format_timestamp(
-    unix_secs: i64,
-    use_local: bool,
-    hour24: bool,
-    show_tz: bool,
-    show_seconds: bool,
-) -> String {
-    if use_local {
-        let dt = Local
-            .timestamp_opt(unix_secs, 0)
-            .single()
-            .unwrap_or_else(|| Local::now());
-        let fmt = if show_seconds {
-            if hour24 { "%H:%M:%S" } else { "%I:%M:%S %p" }
-        } else {
-            if hour24 { "%H:%M" } else { "%I:%M %p" }
-        };
-        let time_part = dt.format(fmt).to_string();
-        if show_tz {
-            let tz = dt.format("%Z").to_string().to_lowercase();
-            format!("{} {}", tz, time_part)
-        } else {
-            time_part
-        }
-    } else {
-        let dt = Utc
-            .timestamp_opt(unix_secs, 0)
-            .single()
-            .unwrap_or_else(|| Utc::now());
-        let fmt = if show_seconds {
-            if hour24 { "%H:%M:%S" } else { "%I:%M:%S %p" }
-        } else {
-            if hour24 { "%H:%M" } else { "%I:%M %p" }
-        };
-        let time_part = dt.format(fmt).to_string();
-        if show_tz {
-            format!("utc {}", time_part)
-        } else {
-            time_part
-        }
-    }
+const TIME_FORMAT: &str = "%H:%M";
+
+pub fn format_timestamp(unix_secs: i64) -> String {
+    Local
+        .timestamp_opt(unix_secs, 0)
+        .single()
+        .unwrap_or_else(Local::now)
+        .format(TIME_FORMAT)
+        .to_string()
 }
 
-pub fn now_timestamp(use_local: bool, hour24: bool, show_tz: bool, show_seconds: bool) -> String {
-    if use_local {
-        let dt = Local::now();
-        let fmt = if show_seconds {
-            if hour24 { "%H:%M:%S" } else { "%I:%M:%S %p" }
-        } else {
-            if hour24 { "%H:%M" } else { "%I:%M %p" }
-        };
-        let time_part = dt.format(fmt).to_string();
-        if show_tz {
-            let tz = dt.format("%Z").to_string().to_lowercase();
-            format!("{} {}", tz, time_part)
-        } else {
-            time_part
-        }
-    } else {
-        let dt = Utc::now();
-        let fmt = if show_seconds {
-            if hour24 { "%H:%M:%S" } else { "%I:%M:%S %p" }
-        } else {
-            if hour24 { "%H:%M" } else { "%I:%M %p" }
-        };
-        let time_part = dt.format(fmt).to_string();
-        if show_tz {
-            format!("utc {}", time_part)
-        } else {
-            time_part
-        }
-    }
+pub fn now_timestamp() -> String {
+    Local::now().format(TIME_FORMAT).to_string()
 }

@@ -14,10 +14,11 @@ use tor_rtcompat::PreferredRuntime;
 
 use tor_hsservice::status::State;
 
-mod config;
+mod cli;
 mod files;
 mod fingerprint;
 mod noise_peer;
+mod paths;
 mod storage;
 mod tui;
 
@@ -27,7 +28,9 @@ use crossterm::{
     terminal::{Clear, ClearType},
 };
 use noise_peer::NoisePeer;
+use std::path::PathBuf;
 use std::process;
+use std::sync::OnceLock;
 use storage::{MessageDirection, Storage, clear_history};
 use zeroize::Zeroize;
 use chrono::Local;
@@ -37,6 +40,8 @@ const CONNECT_RETRY_DELAY: std::time::Duration = std::time::Duration::from_secs(
 // Onion connections normally complete in seconds; past this, a fresh
 // attempt usually gets there faster than continuing to wait.
 const CONNECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(90);
+// Shows "away" to the peer after this long without input.
+const IDLE_AWAY: std::time::Duration = std::time::Duration::from_secs(5 * 60);
 // Each connection allows one password guess, so after a failed attempt the
 // listener waits before accepting the next one: 2s, 4s, 8s, ... up to 5 min.
 const AUTH_BACKOFF_MAX_SECS: u64 = 300;
@@ -50,85 +55,66 @@ struct StatusContext {
     history_saving: bool,
     peer_version: Option<(u8, u8, u8)>,
 }
+// The temporary Tor state directory of a session without --persist, so the
+// panic wipe can remove it: exiting from the wipe skips the TempDir's cleanup.
+static EPHEMERAL_TOR_DIR: OnceLock<PathBuf> = OnceLock::new();
+
 fn build_tor_config(
     persist: bool,
-    bridges: &config::BridgeConfig,
+    bridges: &[String],
 ) -> Result<(TorClientConfig, Option<tempfile::TempDir>), Box<dyn Error>> {
     let mut builder = TorClientConfig::builder();
-    let mut _tmp_dir = None;
+    let mut tmp_dir = None;
 
-    if persist {
-        println!("persistence: enabled");
-        let exe_dir = std::env::current_exe()?
-            .parent()
-            .ok_or("could not determine exe directory")?
-            .to_path_buf();
-        builder
-            .storage()
-            .cache_dir(CfgPath::new_literal(exe_dir.join("cache")));
-        builder
-            .storage()
-            .state_dir(CfgPath::new_literal(exe_dir.join("state")));
+    let (state_dir, cache_dir) = if persist {
+        println!("persistence: enabled ({})", paths::data_dir()?.display());
+        (paths::tor_state_dir()?, paths::tor_cache_dir()?)
     } else {
-        // use tmpfile as directory, since Arti will use one if you don't specify one
+        // Arti falls back to its own default directories if none are set, so
+        // point it at a temporary directory that is removed on exit.
         println!("persistence: disabled (temporary onion address, no message history)");
         let tmp = tempfile::tempdir()?;
-        builder
-            .storage()
-            .cache_dir(CfgPath::new_literal(tmp.path().join("cache")));
-        builder
-            .storage()
-            .state_dir(CfgPath::new_literal(tmp.path().join("state")));
-        _tmp_dir = Some(tmp);
+        let _ = EPHEMERAL_TOR_DIR.set(tmp.path().to_path_buf());
+        let dirs = (tmp.path().join("state"), tmp.path().join("cache"));
+        tmp_dir = Some(tmp);
+        dirs
+    };
+    builder.storage().state_dir(CfgPath::new_literal(state_dir));
+    builder.storage().cache_dir(CfgPath::new_literal(cache_dir));
+
+    for line in bridges {
+        let bridge: arti_client::config::BridgeConfigBuilder = line.parse()?;
+        builder.bridges().bridges().push(bridge);
     }
 
-    if bridges.enabled && !bridges.lines.is_empty() {
-        for line in &bridges.lines {
-            let bridge: arti_client::config::BridgeConfigBuilder = line.parse()?;
-            builder.bridges().bridges().push(bridge);
-        }
-    }
-
-    Ok((builder.build()?, _tmp_dir))
+    Ok((builder.build()?, tmp_dir))
 }
 
 fn perform_panic_and_exit(storage: Option<Storage>) -> Result<(), Box<dyn Error>> {
     use std::io::Write;
 
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or("could not determine exe directory")?
-        .to_path_buf();
-
     if let Some(s) = storage {
         s.wipe();
     }
 
-    let cache_dir = exe_dir.join("cache");
-    if cache_dir.exists() {
-        zero_directory_contents(&cache_dir);
-        let _ = std::fs::remove_dir_all(&cache_dir);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    dirs.extend(paths::data_dir().ok());
+    dirs.extend(paths::files_dir().ok());
+    dirs.extend(EPHEMERAL_TOR_DIR.get().cloned());
+    for dir in dirs.iter().filter(|d| d.exists()) {
+        zero_directory_contents(dir);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
-    let state_dir = exe_dir.join("state");
-    if state_dir.exists() {
-        zero_directory_contents(&state_dir);
-        let _ = std::fs::remove_dir_all(&state_dir);
-    }
-
-    let exports_dir = exe_dir.join("exports");
-    if exports_dir.exists() {
-        zero_directory_contents(&exports_dir);
-        let _ = std::fs::remove_dir_all(&exports_dir);
-    }
-    
-    if let Ok(cfg_path) = crate::config::config_path() {
-        if cfg_path.exists() {
-            let _ = crate::storage::zero_and_delete_file(&cfg_path);
+    // Files from circuitchat before 2.1, kept next to the executable.
+    for item in paths::legacy_items(true) {
+        if item.is_dir() {
+            zero_directory_contents(&item);
+            let _ = std::fs::remove_dir_all(&item);
+        } else {
+            let _ = storage::zero_and_delete_file(&item);
         }
     }
-
-    let _ = crate::files::remove_downloads_dir();
 
     let _ = ratatui::restore();
     let _ = execute!(std::io::stdout(), Clear(ClearType::All), MoveTo(0, 0));
@@ -156,27 +142,13 @@ async fn chat_loop<T>(
     storage: &mut Option<Storage>,
     initial_status: &str,
     status_ctx: &mut StatusContext,
-    time_local: bool,
-    hour24: bool,
-    show_seconds: bool,
-    show_tz: bool,
-    typing_indicators: bool,
-    delivery_receipts: bool,
-    randomize_filenames: bool,
-    message_notification_sound: bool,
-    mention_notification_sound: bool,
     session_timeout_mins: u64,
-    idle_away_mins: u64,
 ) -> Result<(), Box<dyn Error>>
 where
     T: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin + Send + Sized + 'static,
 {
     let mut terminal = ratatui::init();
-    let mut app = tui::App::new(
-        initial_status,
-        message_notification_sound,
-        mention_notification_sound,
-    );
+    let mut app = tui::App::new(initial_status, tui::Settings::default());
     app.session_fingerprint = Some(np.session_fingerprint.clone());
 
     let session_deadline_tokio = if session_timeout_mins > 0 {
@@ -199,7 +171,7 @@ where
                 app.add_plain_message(
                     msg.direction,
                     String::from_utf8_lossy(&msg.content).to_string(),
-                    tui::format_timestamp(msg.timestamp, time_local, hour24, show_tz, show_seconds),
+                    tui::format_timestamp(msg.timestamp),
                 );
             }
         }
@@ -229,7 +201,7 @@ where
                 app.add_plain_message(
                     MessageDirection::System,
                     warn,
-                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                    tui::now_timestamp(),
                 );
             }
         }
@@ -242,11 +214,7 @@ where
 
     let mut last_activity = tokio::time::Instant::now();
     let mut is_away = false;
-    let idle_away_duration = if idle_away_mins > 0 {
-        Some(std::time::Duration::from_secs(idle_away_mins * 60))
-    } else {
-        None
-    };
+    let idle_away_duration = Some(IDLE_AWAY);
 
     let mut ping_interval = tokio::time::interval(std::time::Duration::from_secs(15));
     ping_interval.reset();
@@ -259,7 +227,7 @@ where
     app.add_plain_message(
             MessageDirection::System,
             "compare the fingerprint at the bottom with your peer's. if it is the same, the connection is secure.".to_string(),
-            tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+            tui::now_timestamp(),
         );
     loop {
         terminal.draw(|f| app.draw(f))?;
@@ -287,7 +255,7 @@ where
                 app.add_plain_message(
                     MessageDirection::Sent,
                     format!("[file] cancelled sending {}", out.name),
-                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                    tui::now_timestamp(),
                 );
                 app.clear_send_progress();
                 continue;
@@ -300,7 +268,7 @@ where
                         app.add_plain_message(
                             MessageDirection::Sent,
                             format!("[file] send error: {}", e),
-                            tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                            tui::now_timestamp(),
                         );
                         app.clear_send_progress();
                         outgoing_file = None;
@@ -319,7 +287,7 @@ where
                             out.name,
                             files::format_size(out.size)
                         ),
-                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                        tui::now_timestamp(),
                     );
                     app.clear_send_progress();
                 }
@@ -327,7 +295,7 @@ where
                     app.add_plain_message(
                         MessageDirection::Sent,
                         format!("[file] read error: {}", e),
-                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                        tui::now_timestamp(),
                     );
                     app.clear_send_progress();
                     outgoing_file = None;
@@ -391,7 +359,7 @@ where
                                     app.add_plain_message(
                                         MessageDirection::System,
                                         warn,
-                                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                        tui::now_timestamp(),
                                     );
                                 }
                             }
@@ -405,17 +373,17 @@ where
                                 app.add_message(
                                     MessageDirection::Received,
                                     spans,
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                    tui::now_timestamp(),
                                 );
                                 if let Some(ref s) = *storage {
                                     if let Err(e) = s.save_message(MessageDirection::Received, &msg) {
                                         app.status = format!("save error: {}", e);
                                     }
                                 }
-                                if delivery_receipts {
+                                if app.settings.read_receipts {
                                     let _ = np.send(&files::encode_delivered()).await;
                                 }
-                                if typing_indicators {
+                                if app.settings.typing_indicators {
                                     app.peer_typing = false;
                                     app.status = app.status.replace(" | peer is typing...", "");
                                 }
@@ -432,7 +400,7 @@ where
                                         "[file] peer wants to send {} ({}) - type /accept or /reject",
                                         name, size_str
                                     ),
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                    tui::now_timestamp(),
                                 );
                                 app.pending_incoming_offer = Some((name, size, checksum));
                             }
@@ -461,7 +429,7 @@ where
                                                     files::format_size(size),
                                                     path.display()
                                                 ),
-                                                tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                                tui::now_timestamp(),
                                             );
                                             app.status = "file received".to_string();
                                             app.clear_recv_progress();
@@ -479,7 +447,7 @@ where
                                         app.add_plain_message(
                                         MessageDirection::Received,
                                         "[file] peer cancelled the transfer".to_string(),
-                                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                        tui::now_timestamp(),
                                     );
                                     app.status = "transfer cancelled by peer".to_string();
                                     app.clear_recv_progress();
@@ -493,7 +461,7 @@ where
                                         app.add_plain_message(
                                             MessageDirection::Received,
                                             format!("[file] peer accepted {}", out.name),
-                                            tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                            tui::now_timestamp(),
                                         );
                                         app.set_send_progress(out.name.clone(), out.size);
                                         app.update_send_progress(out.sent);
@@ -506,25 +474,25 @@ where
                                     app.add_plain_message(
                                         MessageDirection::Received,
                                         format!("[file] peer rejected {}", out.name),
-                                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                        tui::now_timestamp(),
                                     );
                                 }
                             }
                             files::ParsedMessage::TypingStart => {
-                                if typing_indicators {
+                                if app.settings.typing_indicators {
                                     app.peer_typing = true;
                                     let current = app.status.trim_end_matches(" | peer is typing...").to_string();
                                     app.status = format!("{} | peer is typing...", current);
                                 }
                             }
                             files::ParsedMessage::TypingStop => {
-                                if typing_indicators {
+                                if app.settings.typing_indicators {
                                     app.peer_typing = false;
                                     app.status = app.status.replace(" | peer is typing...", "");
                                 }
                             }
                             files::ParsedMessage::Delivered => {
-                                if delivery_receipts && app.pending_delivery > 0 {
+                                if app.settings.read_receipts && app.pending_delivery > 0 {
                                     app.pending_delivery -= 1;
                                     app.mark_last_sent_delivered();
                                 }
@@ -537,7 +505,7 @@ where
                                     app.add_plain_message(
                                         MessageDirection::Received,
                                         "Pong!".to_string(),
-                                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                        tui::now_timestamp(),
                                     );
                                 }
                                 awaiting_ping_response = false;
@@ -571,7 +539,7 @@ where
                             let _ = np.send(&files::encode_back()).await;
                         }
                         let submitted = app.handle_key(key);
-                        if typing_indicators {
+                        if app.settings.typing_indicators {
                                 let now_empty = app.input.is_empty();
                                 if last_input_empty && !now_empty {
                                     let _ = np.send(&files::encode_typing_start()).await;
@@ -585,9 +553,7 @@ where
                                 let path = text[6..].trim();
                                 match files::OutgoingFile::open(path) {
                                     Ok(mut out) => {
-                                        if randomize_filenames {
-                                            out.name = files::randomize_filename_preserve_ext(&out.name);
-                                        }
+                                        out.name = files::randomize_filename_preserve_ext(&out.name);
                                         if let Err(e) = np.send(
                                             &files::encode_offer_with_checksum(&out.name, out.size, Some(&out.checksum)),
                                         ).await {
@@ -600,7 +566,7 @@ where
                                                     out.name,
                                                     files::format_size(out.size)
                                                 ),
-                                                tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                                tui::now_timestamp(),
                                             );
                                             pending_offer = Some(out);
                                         }
@@ -615,7 +581,7 @@ where
                                         app.add_plain_message(
                                             MessageDirection::Sent,
                                             "[file] cancelled receiving".to_string(),
-                                            tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                            tui::now_timestamp(),
                                         );
                                     app.status = "cancelled incoming transfer".to_string();
                                     app.clear_recv_progress();
@@ -641,7 +607,7 @@ where
                                                     app.add_plain_message(
                                                         MessageDirection::Received,
                                                         format!("[file] already downloaded {}", name),
-                                                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                                        tui::now_timestamp(),
                                                     );
                                                     app.pending_incoming_offer = None;
                                                     continue;
@@ -663,7 +629,7 @@ where
                                                 app.add_plain_message(
                                                     MessageDirection::Sent,
                                                     format!("[file] accepted {}", name),
-                                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                                    tui::now_timestamp(),
                                                 );
                                             }
                                             Err(e) => {
@@ -682,7 +648,7 @@ where
                                     app.add_plain_message(
                                         MessageDirection::Sent,
                                         format!("[file] rejected {}", name),
-                                        tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                        tui::now_timestamp(),
                                     );
                                 } else {
                                     app.status = "no pending file offer".to_string();
@@ -696,7 +662,7 @@ where
                                 app.add_plain_message(
                                     MessageDirection::System,
                                     "database cleared".to_string(),
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds)
+                                    tui::now_timestamp()
                                 );
                             } else if text == "/clear" {
                                 app.messages.clear();
@@ -710,10 +676,10 @@ where
                                 app.add_plain_message(
                                     MessageDirection::System,
                                     "[help] available commands: /clear, /help, /status, /send, /ping, /panic, /wipe, /find".to_string(),
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                    tui::now_timestamp(),
                                 );
                             } else if text == "/status" {
-                                let ts = tui::now_timestamp(time_local, hour24, show_tz, show_seconds);
+                                let ts = tui::now_timestamp();
                                 let bs_line = if let Some(s) = status_ctx.bootstrap_secs {
                                     format!("[status] tor: connected ({:.1}s bootstrap)", s)
                                 } else {
@@ -743,13 +709,13 @@ where
                                 app.add_plain_message(
                                     MessageDirection::System,
                                     format!("[status] peer protocol version: {}", peer_version_str),
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                    tui::now_timestamp(),
                                 );
                                 let (our_major, our_minor, our_patch) = files::protocol_version();
                                 app.add_plain_message(
                                     MessageDirection::System,
                                     format!("[status] protocol version: {}.{}.{}", our_major, our_minor, our_patch),
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                    tui::now_timestamp(),
                                 );
                                 let identity_line = if status_ctx.identity_persist {
                                     "[status] identity: persistent".to_string()
@@ -788,7 +754,7 @@ where
                                 app.add_plain_message(
                                     MessageDirection::Sent,
                                     "Ping?".to_string(),
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                    tui::now_timestamp(),
                                 );
                                 let _ = np.send(&files::encode_ping()).await;
                             } else if text == "/exportchat" {
@@ -821,13 +787,7 @@ where
                                                             MessageDirection::Received => "peer",
                                                             MessageDirection::System => "system",
                                                         };
-                                                        let time = tui::format_timestamp(
-                                                            msg.timestamp,
-                                                            time_local,
-                                                            hour24,
-                                                            show_tz,
-                                                            show_seconds,
-                                                        );
+                                                        let time = tui::format_timestamp(msg.timestamp);
                                                         let text = String::from_utf8_lossy(&msg.content);
                                                         if let Err(e) = writeln!(f, "[{}] {}: {}", time, prefix, text)
                                                         {
@@ -859,7 +819,7 @@ where
                                                 app.add_plain_message(
                                                     MessageDirection::System,
                                                     format!("[export] saved chat to {}", path.display()),
-                                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                                    tui::now_timestamp(),
                                                 );
                                             }
                                             Err(e) => {
@@ -872,7 +832,7 @@ where
                                     }
                                 }
                             } else if text.starts_with("/find") {
-                                let ts = tui::now_timestamp(time_local, hour24, show_tz, show_seconds);
+                                let ts = tui::now_timestamp();
                                 let term = text[6..].trim();
                                 if term.is_empty() {
                                     app.add_plain_message(MessageDirection::System, "[find] usage: /find <term>".to_string(), ts);
@@ -894,7 +854,7 @@ where
                                                 app.add_message(
                                                     MessageDirection::System,
                                                     spans,
-                                                    tui::format_timestamp(msg.timestamp, time_local, hour24, show_tz, show_seconds),
+                                                    tui::format_timestamp(msg.timestamp),
                                                 );
                                             }
                                         }
@@ -915,13 +875,13 @@ where
                                 app.add_plain_message(
                                     MessageDirection::Sent,
                                     text,
-                                    tui::now_timestamp(time_local, hour24, show_tz, show_seconds),
+                                    tui::now_timestamp(),
                                 );
-                                if typing_indicators {
+                                if app.settings.typing_indicators {
                                     let _ = np.send(&files::encode_typing_stop()).await;
                                     last_input_empty = true;
                                 }
-                                if delivery_receipts {
+                                if app.settings.read_receipts {
                                     app.pending_delivery += 1;
                                 }
                                 if let Some(ref s) = *storage {
@@ -951,17 +911,9 @@ async fn run_initiator(
     tor: &TorClient<PreferredRuntime>,
     peer_onion: &str,
     mut storage: Option<Storage>,
-    time_local: bool,
-    hour24: bool,
-    show_seconds: bool,
-    show_tz: bool,
     auth_enabled: bool,
     password: String,
-    typing_indicators: bool,
-    delivery_receipts: bool,
-    randomize_filenames: bool,
-    message_notification_sound: bool,
-    mention_notification_sound: bool,
+    session_timeout_mins: u64,
 ) -> Result<(), Box<dyn Error>> {
     let mut prefs = StreamPrefs::new();
     prefs.connect_to_onion_services(arti_client::config::BoolOrAuto::Explicit(true));
@@ -1024,25 +976,7 @@ async fn run_initiator(
                 password_owned.zeroize();
                 let initial_status = "connected";
 
-                return chat_loop(
-                    np,
-                    &mut storage,
-                    &initial_status,
-                    &mut status_ctx,
-                    time_local,
-                    hour24,
-                    show_seconds,
-                    show_tz,
-                    typing_indicators,
-                    delivery_receipts,
-                    randomize_filenames,
-                    message_notification_sound,
-                    mention_notification_sound,
-                    crate::config::load_or_create()?
-                        .privacy
-                        .session_timeout_mins,
-                    crate::config::load_or_create()?.privacy.idle_away_mins,
-                )
+                return chat_loop(np, &mut storage, &initial_status, &mut status_ctx, session_timeout_mins)
                 .await;
             }
             Err(e) => {
@@ -1061,17 +995,9 @@ async fn run_initiator(
 async fn run_responder(
     tor: &TorClient<PreferredRuntime>,
     mut storage: Option<Storage>,
-    time_local: bool,
-    hour24: bool,
-    show_seconds: bool,
-    show_tz: bool,
     auth_enabled: bool,
     password: String,
-    typing_indicators: bool,
-    delivery_receipts: bool,
-    randomize_filenames: bool,
-    message_notification_sound: bool,
-    mention_notification_sound: bool,
+    session_timeout_mins: u64,
 ) -> Result<(), Box<dyn Error>> {
     let config = OnionServiceConfigBuilder::default()
         .nickname("circuitchat".to_owned().try_into()?)
@@ -1195,25 +1121,7 @@ async fn run_responder(
             peer_version: None,
         };
 
-        if let Err(e) = chat_loop(
-            np,
-            &mut storage,
-            &status,
-            &mut status_ctx,
-            time_local,
-            hour24,
-            show_seconds,
-            show_tz,
-            typing_indicators,
-            delivery_receipts,
-            randomize_filenames,
-            message_notification_sound,
-            mention_notification_sound,
-            crate::config::load_or_create()?
-                .privacy
-                .session_timeout_mins,
-            crate::config::load_or_create()?.privacy.idle_away_mins,
-        )
+        if let Err(e) = chat_loop(np, &mut storage, &status, &mut status_ctx, session_timeout_mins)
         .await
         {
             eprintln!("chat loop ended with error: {}", e);
@@ -1225,76 +1133,104 @@ async fn run_responder(
     Ok(())
 }
 
+/// --reset: deletes saved history and Tor state, including files left next
+/// to the executable by circuitchat before 2.1. Received files are kept.
+fn reset() -> Result<(), Box<dyn Error>> {
+    let data = paths::data_dir()?;
+    if data.exists() {
+        std::fs::remove_dir_all(&data)?;
+        println!("deleted {}", data.display());
+    }
+    for item in paths::legacy_items(false) {
+        if item.is_dir() {
+            std::fs::remove_dir_all(&item)?;
+        } else {
+            std::fs::remove_file(&item)?;
+        }
+        println!("deleted {}", item.display());
+    }
+    Ok(())
+}
+
+fn warn_about_legacy_files() {
+    let Some(dir) = paths::legacy_dir() else {
+        return;
+    };
+    let data = paths::data_dir()
+        .map(|d| d.display().to_string())
+        .unwrap_or_else(|_| "the new data folder".to_string());
+    eprintln!("note: found files from circuitchat 2.0 or older in {}", dir.display());
+    eprintln!("  circuitchat.toml is no longer used, and may contain a password in plain text.");
+    eprintln!("  to keep a saved onion address and history, move circuitchat.db, state and cache into {}", data);
+    eprintln!("  or run `circuitchat --reset` to delete the old files.");
+}
+
+fn prompt_secret(prompt: &str, confirm: bool) -> Result<String, Box<dyn Error>> {
+    let secret = rpassword::prompt_password(format!("{}: ", prompt))?;
+    if secret.is_empty() {
+        return Err(format!("{} cannot be empty", prompt).into());
+    }
+    if confirm && rpassword::prompt_password(format!("confirm {}: ", prompt))? != secret {
+        return Err(format!("{}s do not match", prompt).into());
+    }
+    Ok(secret)
+}
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let args: Vec<String> = env::args().collect();
-    if args.len() >= 2 && args[1] == "--reset" {
-        if let Err(e) = (|| -> Result<(), Box<dyn Error>> {
-            let exe_dir = std::env::current_exe()?
-                .parent()
-                .ok_or("could not determine exe directory")?
-                .to_path_buf();
-
-            let db = exe_dir.join("circuitchat.db");
-            if db.exists() {
-                std::fs::remove_file(&db)?;
-                println!("deleted {}", db.display());
-            }
-
-            let cache = exe_dir.join("cache");
-            if cache.exists() {
-                std::fs::remove_dir_all(&cache)?;
-                println!("deleted {}", cache.display());
-            }
-
-            let state = exe_dir.join("state");
-            if state.exists() {
-                std::fs::remove_dir_all(&state)?;
-                println!("deleted {}", state.display());
-            }
-
-            Ok(())
-        })() {
-            eprintln!("reset failed: {}", e);
-            std::process::exit(1);
+    let args: Vec<String> = env::args().skip(1).collect();
+    let opts = match cli::parse(&args) {
+        Ok(cli::Command::Run(opts)) => opts,
+        Ok(cli::Command::Help) => {
+            println!("{}", cli::USAGE);
+            return Ok(());
         }
-        println!("state reset complete");
-        return Ok(());
-    }
-
-    if args.iter().any(|a| a == "--version") {
-        println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
-        return Ok(());
-    }
-
-    if args.len() < 2 {
-        eprintln!(
-            "usage: {} (initiate <onion_addr> | listen) [--reset, --version]",
-            args[0]
-        );
-        std::process::exit(2);
-    }
-    println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
-    let cfg = config::load_or_create()?;
-    let mut passphrase = config::resolve_passphrase(&cfg)?;
-    let auth_password = config::resolve_auth_password(&cfg)?;
-
-    let storage = match passphrase {
-        Some(ref p) if cfg.identity.persist => Some(Storage::open(p)?),
-        _ => None,
+        Ok(cli::Command::Version) => {
+            println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
+            return Ok(());
+        }
+        Ok(cli::Command::Reset) => {
+            if let Err(e) = reset() {
+                eprintln!("reset failed: {}", e);
+                process::exit(1);
+            }
+            println!("reset complete");
+            return Ok(());
+        }
+        Err(e) => {
+            eprintln!("{}\n\n{}", e, cli::USAGE);
+            process::exit(2);
+        }
     };
 
-    if let Some(ref mut p) = passphrase {
-        p.zeroize();
-    }
+    println!("circuitchat v{}", env!("CARGO_PKG_VERSION"));
+    warn_about_legacy_files();
 
-    let (tor_config, _ephemeral_dir) = build_tor_config(cfg.identity.persist, &cfg.bridge)?;
+    let storage = if opts.persist {
+        let first_run = !paths::db_path()?.exists();
+        let mut passphrase = prompt_secret("history passphrase", first_run)?;
+        let opened = Storage::open(&passphrase);
+        passphrase.zeroize();
+        Some(opened?)
+    } else {
+        None
+    };
+
+    let auth_password = if opts.auth {
+        Some(prompt_secret("session password", false).map_err(|e| {
+            format!("{} (use --no-auth to chat without a password)", e)
+        })?)
+    } else {
+        None
+    };
+
+    let (tor_config, _ephemeral_dir) = build_tor_config(opts.persist, &opts.bridges)?;
 
     println!("bootstrapping tor...");
-    if cfg.bridge.enabled && !cfg.bridge.lines.is_empty() {
-        println!("bridges: active ({} configured)", cfg.bridge.lines.len());
-    } else {
+    if opts.bridges.is_empty() {
         println!("bridges: not configured");
+    } else {
+        println!("bridges: active ({} configured)", opts.bridges.len());
     }
     let start = std::time::Instant::now();
     let tor = TorClient::<PreferredRuntime>::create_bootstrapped(tor_config).await?;
@@ -1305,51 +1241,27 @@ async fn main() -> Result<(), Box<dyn Error>> {
         println!("(note: tor bootstrap was fast, probably using cached tor state)");
     }
 
-    match args[1].as_str() {
-        "initiate" => {
-            if args.len() < 3 {
-                eprintln!("usage: {} initiate <onion_addr>", args[0]);
-                std::process::exit(2);
-            }
+    match opts.mode {
+        cli::Mode::Initiate(ref peer) => {
             run_initiator(
                 &tor,
-                &args[2],
+                peer,
                 storage,
-                cfg.time.local,
-                cfg.time.hour24,
-                cfg.time.show_seconds,
-                cfg.time.show_tz,
-                cfg.auth.enabled,
+                opts.auth,
                 auth_password.unwrap_or_default(),
-                cfg.privacy.typing_status,
-                cfg.privacy.read_receipts,
-                cfg.privacy.randomize_filenames,
-                cfg.ui.message_notification_sound,
-                cfg.ui.mention_notification_sound,
+                opts.timeout_mins,
             )
             .await?;
         }
-        "listen" => {
+        cli::Mode::Listen => {
             run_responder(
                 &tor,
                 storage,
-                cfg.time.local,
-                cfg.time.hour24,
-                cfg.time.show_seconds,
-                cfg.time.show_tz,
-                cfg.auth.enabled,
+                opts.auth,
                 auth_password.unwrap_or_default(),
-                cfg.privacy.typing_status,
-                cfg.privacy.read_receipts,
-                cfg.privacy.randomize_filenames,
-                cfg.ui.message_notification_sound,
-                cfg.ui.mention_notification_sound,
+                opts.timeout_mins,
             )
             .await?;
-        }
-        _ => {
-            eprintln!("unknown mode: {}", args[1]);
-            std::process::exit(2);
         }
     }
 

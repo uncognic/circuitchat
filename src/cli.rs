@@ -1,0 +1,151 @@
+//! Command-line parsing. circuitchat has no config file: anything that has
+//! to be decided before Tor starts is a flag, and everything else has a
+//! private default.
+
+pub const USAGE: &str = "\
+usage: circuitchat (listen | initiate <onion_addr>) [options]
+       circuitchat --reset | --version | --help
+
+options:
+  --persist          keep your onion address and encrypted history between runs
+  --no-auth          don't use a session password
+  --bridge <line>    connect to tor through a bridge (repeat for more bridges)
+  --timeout <mins>   end the session with a secure wipe after <mins> minutes
+
+--reset deletes your saved history and tor state.";
+
+#[derive(Debug, PartialEq)]
+pub enum Mode {
+    Listen,
+    Initiate(String),
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Options {
+    pub mode: Mode,
+    pub persist: bool,
+    pub auth: bool,
+    pub bridges: Vec<String>,
+    pub timeout_mins: u64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum Command {
+    Run(Options),
+    Reset,
+    Version,
+    Help,
+}
+
+/// Parses the arguments after the program name.
+pub fn parse(args: &[String]) -> Result<Command, String> {
+    let mut mode = None;
+    let mut persist = false;
+    let mut auth = true;
+    let mut bridges = Vec::new();
+    let mut timeout_mins = 0;
+
+    let mut iter = args.iter();
+    while let Some(arg) = iter.next() {
+        match arg.as_str() {
+            "--help" | "-h" => return Ok(Command::Help),
+            "--version" | "-V" => return Ok(Command::Version),
+            "--reset" => return Ok(Command::Reset),
+            "--persist" => persist = true,
+            "--no-auth" => auth = false,
+            "--bridge" => {
+                let line = iter.next().ok_or("--bridge needs a bridge line")?;
+                bridges.push(line.clone());
+            }
+            "--timeout" => {
+                let value = iter.next().ok_or("--timeout needs a number of minutes")?;
+                timeout_mins = value
+                    .parse()
+                    .map_err(|_| format!("--timeout: '{}' is not a number of minutes", value))?;
+            }
+            flag if flag.starts_with('-') => return Err(format!("unknown option: {}", flag)),
+            "listen" if mode.is_none() => mode = Some(Mode::Listen),
+            "initiate" if mode.is_none() => {
+                let addr = iter.next().ok_or("initiate needs the peer's onion address")?;
+                mode = Some(Mode::Initiate(addr.clone()));
+            }
+            other => return Err(format!("unexpected argument: {}", other)),
+        }
+    }
+
+    let mode = mode.ok_or("choose listen or initiate")?;
+    Ok(Command::Run(Options {
+        mode,
+        persist,
+        auth,
+        bridges,
+        timeout_mins,
+    }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_str(s: &str) -> Result<Command, String> {
+        let args: Vec<String> = s.split_whitespace().map(String::from).collect();
+        parse(&args)
+    }
+
+    fn run(s: &str) -> Options {
+        match parse_str(s) {
+            Ok(Command::Run(o)) => o,
+            other => panic!("expected options, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn defaults_are_private() {
+        let o = run("listen");
+        assert_eq!(o.mode, Mode::Listen);
+        assert!(!o.persist);
+        assert!(o.auth);
+        assert!(o.bridges.is_empty());
+        assert_eq!(o.timeout_mins, 0);
+    }
+
+    #[test]
+    fn flags_can_come_before_or_after_the_mode() {
+        let o = run("--persist initiate abc.onion --no-auth --timeout 15");
+        assert_eq!(o.mode, Mode::Initiate("abc.onion".into()));
+        assert!(o.persist);
+        assert!(!o.auth);
+        assert_eq!(o.timeout_mins, 15);
+    }
+
+    #[test]
+    fn bridges_can_be_repeated() {
+        let args: Vec<String> = ["listen", "--bridge", "1.2.3.4:443 AAAA", "--bridge", "5.6.7.8:9001 BBBB"]
+            .iter()
+            .map(|s| s.to_string())
+            .collect();
+        let Ok(Command::Run(o)) = parse(&args) else {
+            panic!("expected options");
+        };
+        assert_eq!(o.bridges, vec!["1.2.3.4:443 AAAA", "5.6.7.8:9001 BBBB"]);
+    }
+
+    #[test]
+    fn standalone_commands() {
+        assert_eq!(parse_str("--reset"), Ok(Command::Reset));
+        assert_eq!(parse_str("--version"), Ok(Command::Version));
+        assert_eq!(parse_str("listen --help"), Ok(Command::Help));
+    }
+
+    #[test]
+    fn errors() {
+        assert!(parse_str("").is_err());
+        assert!(parse_str("initiate").is_err());
+        assert!(parse_str("listen --timeout").is_err());
+        assert!(parse_str("listen --timeout soon").is_err());
+        assert!(parse_str("listen --bridge").is_err());
+        assert!(parse_str("listen --persit").is_err());
+        assert!(parse_str("listen listen").is_err());
+        assert!(parse_str("listen initiate x.onion").is_err());
+    }
+}

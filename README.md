@@ -20,5 +20,24 @@ p2p encrypted messaging over tor in rust. creates ephemeral onion services for c
 
 ## Quick start
 ```
-usage: circuitchat (initiate <onion_addr> | listen) [--reset, --version]
+circuitchat listen                  # prints your onion address: give it to your peer
+circuitchat initiate <onion_addr>   # connect to a peer's address
 ```
+both sides are asked for a session password and must enter the same one, or both run with `--no-auth`.
+
+```
+usage: circuitchat (listen | initiate <onion_addr>) [options]
+       circuitchat --reset | --version | --help
+
+options:
+  --persist          keep your onion address and encrypted history between runs
+  --no-auth          don't use a session password
+  --bridge <line>    connect to tor through a bridge (repeat for more bridges)
+  --timeout <mins>   end the session with a secure wipe after <mins> minutes
+```
+
+## Files
+- by default nothing is kept: tor state lives in a temporary directory that is removed on exit
+- `--persist` keeps your onion address and encrypted history in `~/.local/share/circuitchat` (windows: `%LOCALAPPDATA%\circuitchat\data`, macos: `~/Library/Application Support/circuitchat`)
+- received files and chat exports go to a `circuitchat` folder inside your downloads folder
+- `/panic` or ctrl+w wipes all of the above and exits; `--reset` deletes saved history and tor state

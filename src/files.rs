@@ -335,31 +335,16 @@ impl OutgoingFile {
     }
 }
 fn downloads_dir() -> Result<PathBuf, Box<dyn Error>> {
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or("could not determine executable directory")?
-        .to_path_buf();
-    Ok(exe_dir.join("downloads"))
+    crate::paths::files_dir()
 }
 
 pub fn exports_dir() -> Result<PathBuf, Box<dyn Error>> {
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or("could not determine executable directory")?
-        .to_path_buf();
-    Ok(exe_dir.join("exports"))
+    crate::paths::exports_dir()
 }
 
 pub fn download_path(name: &str) -> Result<PathBuf, Box<dyn Error>> {
     let dir = downloads_dir()?;
     Ok(dir.join(sanitize_filename(name)))
-}
-pub fn remove_downloads_dir() -> Result<(), Box<dyn Error>> {
-    let dir = downloads_dir()?;
-    if dir.exists() {
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-    Ok(())
 }
 pub fn file_xxh3(path: &Path) -> Result<Vec<u8>, Box<dyn Error>> {
     use xxhash_rust::xxh3::Xxh3;

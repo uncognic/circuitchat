@@ -54,6 +54,9 @@ impl Storage {
     }
 
     fn open_at(db_path: PathBuf, passphrase: &str) -> Result<Self, Box<dyn Error>> {
+        if let Some(dir) = db_path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
         let is_new = !db_path.exists();
         let conn = Connection::open(&db_path)?;
 
@@ -207,11 +210,7 @@ pub fn clear_history(storage: Option<Storage>) -> Result<(), Box<dyn Error>> {
 }
 
 pub fn db_path() -> Result<PathBuf, Box<dyn Error>> {
-    let exe_dir = std::env::current_exe()?
-        .parent()
-        .ok_or("could not determine exe directory")?
-        .to_path_buf();
-    Ok(exe_dir.join("circuitchat.db"))
+    crate::paths::db_path()
 }
 
 pub struct Message {
